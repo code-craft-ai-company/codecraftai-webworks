@@ -692,6 +692,14 @@ dictionary-size check when nothing is registered), so an application
 without extensions executes no hook for a request. Hook callbacks are
 synchronous and run on the dispatching thread.
 
+The HEAD rule: the response to `HEAD` keeps the status, headers and cookies
+of the `GET` response and has no body (`Response.without_body()`). It
+declares the `Content-Length` the `GET` body has when that is known -- a
+length the handler declared is kept, otherwise it is the length of the body
+left out -- and none when it is not known (a streaming response, a
+`Transfer-Encoding`, a 1xx, 204 or 304 status). A server never derives a
+`Content-Length` from the empty body of a `HEAD` response.
+
 ### Exception Classes
 
 ```python

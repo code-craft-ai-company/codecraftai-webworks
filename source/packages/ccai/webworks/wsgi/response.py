@@ -323,7 +323,8 @@ class ResponseBuilder:
     
     def build(
         self,
-        response: Any
+        response: Any,
+        request_method: Optional[str] = None
     ) -> Tuple[str, List[Tuple[str, str]], Iterable[bytes]]:
         """
             Convert Response to WSGI format.
@@ -332,7 +333,14 @@ class ResponseBuilder:
             the framework, including streaming responses, whose body is passed
             on as an iterator and not collected in memory.
             
+            A Content-Length the response does not declare is taken from its
+            body, except for an empty body in answer to HEAD: a HEAD response
+            may only state the length GET would send, and an empty body does
+            not tell what that is.
+            
             :param response: Response object.
+            :param request_method: The method of the request being answered,
+                                   when it is known.
             
             :returns: Tuple of (status, headers, body_iterator).
             
@@ -377,6 +385,12 @@ class ResponseBuilder:
             body_length = None
             if status_has_body:
                 body_length = len(body)
+            
+            # The body of a HEAD response was left out by the application,
+            # so an empty one is not the length GET would send. A length the
+            # response declares is kept by format_header_list.
+            if len(body) == 0 and request_method is not None and request_method.upper() == "HEAD":
+                body_length = None
             
             # Determine content type for responses with body
             content_type = None

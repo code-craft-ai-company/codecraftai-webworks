@@ -1342,6 +1342,97 @@ def test_head_request_gets_no_body():
     return
 
 
+async def _declared_length_app(scope, receive, send):
+    """
+        An ASGI app that declares a Content-Length of 5 and leaves the
+        body out, as the dispatcher answers HEAD.
+    """
+    await receive()
+    await send({
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [(b"content-type", b"text/plain"), (b"content-length", b"5")],
+    })
+    await send({"type": "http.response.body", "body": b""})
+
+
+async def _bodyless_app(scope, receive, send):
+    """
+        An ASGI app that leaves the body out and declares no length.
+    """
+    await receive()
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+    await send({"type": "http.response.body", "body": b""})
+
+
+def test_head_response_keeps_the_declared_content_length():
+    """
+        Test that a HEAD response whose application left the body out is
+        sent with the Content-Length it declared and the connection stays
+        open.
+    """
+    _handler, transport = _exchange(_declared_length_app, [b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n"])
+
+    head, _separator, body = transport.written_data.partition(b"\r\n\r\n")
+
+    if body != b"":
+        errmsg = "Expected no body for HEAD, got {!r}".format(body)
+        raise AssertionError(errmsg)
+
+    if head.lower().count(b"content-length:") != 1 or b"content-length: 5" not in head:
+        errmsg = "Expected the one declared 'content-length: 5' in the head: {!r}".format(head)
+        raise AssertionError(errmsg)
+
+    if transport.is_closed:
+        raise AssertionError("Expected the keep-alive connection to stay open.")
+
+    return
+
+
+def test_head_response_without_a_body_or_length_declares_none():
+    """
+        Test that no Content-Length is made up for a HEAD response whose
+        application sent no body and declared no length: an empty body
+        does not tell what GET would send.
+    """
+    _handler, transport = _exchange(_bodyless_app, [b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n"])
+
+    head, _separator, body = transport.written_data.partition(b"\r\n\r\n")
+
+    if body != b"":
+        errmsg = "Expected no body for HEAD, got {!r}".format(body)
+        raise AssertionError(errmsg)
+
+    if b"content-length" in head.lower():
+        errmsg = "Expected no content-length in the head: {!r}".format(head)
+        raise AssertionError(errmsg)
+
+    if b"transfer-encoding" in head.lower():
+        errmsg = "Expected no transfer-encoding in the head: {!r}".format(head)
+        raise AssertionError(errmsg)
+
+    if transport.is_closed:
+        raise AssertionError("Expected the keep-alive connection to stay open.")
+
+    return
+
+
+def test_get_response_without_a_body_still_declares_its_length():
+    """
+        Test that an empty GET body is declared as empty, so the client can
+        tell the response is complete.
+    """
+    _handler, transport = _exchange(_bodyless_app, [b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"])
+
+    head, _separator, _body = transport.written_data.partition(b"\r\n\r\n")
+
+    if b"content-length: 0" not in head:
+        errmsg = "Expected 'content-length: 0' in the response head: {!r}".format(head)
+        raise AssertionError(errmsg)
+
+    return
+
+
 # =============================================================================
 # Unit Tests for receive() and http.disconnect
 # =============================================================================

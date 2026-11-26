@@ -1021,3 +1021,127 @@ def test_property_exception_propagation():
     
     return
 
+
+def _serve_through_dispatcher(method: str, path: str, handler: Callable) -> Tuple[MockStartResponse, bytes]:
+    """
+        Send one request through a WSGI application that serves a dispatcher
+        with a single GET route.
+        
+        :returns: A tuple of (start_response, body).
+    """
+    from ccai.webworks.endpoints.descriptor import EndpointDescriptor
+    from ccai.webworks.routing import Dispatcher, Router
+    
+    router = Router()
+    router.add_endpoint(EndpointDescriptor(
+        handler=handler,
+        path="/resource",
+        methods=["GET"],
+        module="test_application",
+    ))
+    dispatcher = Dispatcher(router)
+    
+    app = create_wsgi_application(config={"handler": dispatcher.dispatch})
+    
+    environ = generate_random_environ()
+    environ["REQUEST_METHOD"] = method
+    environ["PATH_INFO"] = path
+    environ["QUERY_STRING"] = ""
+    environ["CONTENT_LENGTH"] = "0"
+    environ["wsgi.input"] = BytesIO(b"")
+    
+    start_response = MockStartResponse()
+    body = b"".join(app(environ, start_response))
+    
+    rtnval = (start_response, body)
+    return rtnval
+
+
+def _content_lengths(start_response: MockStartResponse) -> List[str]:
+    """
+        :returns: The value of every Content-Length header of a response.
+    """
+    rtnval = [value for name, value in start_response.headers if name.lower() == "content-length"]
+    return rtnval
+
+
+def test_wsgi_application_head_declares_the_content_length_of_get():
+    """
+        Test that a HEAD response of a dispatcher leaves the application
+        with the Content-Length of the GET response and no body.
+    """
+    def handler(request: Request) -> Dict[str, str]:
+        return {"name": "x" * 20}
+    
+    get_started, get_body = _serve_through_dispatcher("GET", "/resource", handler)
+    head_started, head_body = _serve_through_dispatcher("HEAD", "/resource", handler)
+    
+    if len(get_body) == 0:
+        raise AssertionError("Expected the GET response to have a body")
+    
+    if head_body != b"":
+        errmsg = f"Expected no body for HEAD, got {head_body!r}"
+        raise AssertionError(errmsg)
+    
+    if _content_lengths(get_started) != [str(len(get_body))]:
+        errmsg = f"Expected the GET Content-Length {len(get_body)}, got {get_started.headers}"
+        raise AssertionError(errmsg)
+    
+    if _content_lengths(head_started) != _content_lengths(get_started):
+        errmsg = f"Expected HEAD to declare the GET length {len(get_body)}, got {head_started.headers}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_wsgi_application_head_of_an_unknown_path_declares_the_content_length_of_get():
+    """
+        Test that the 404 answer to HEAD declares the length of the error
+        body GET receives.
+    """
+    def handler(request: Request) -> Dict[str, str]:
+        return {}
+    
+    get_started, get_body = _serve_through_dispatcher("GET", "/missing", handler)
+    head_started, head_body = _serve_through_dispatcher("HEAD", "/missing", handler)
+    
+    if not head_started.status.startswith("404"):
+        errmsg = f"Expected 404, got '{head_started.status}'"
+        raise AssertionError(errmsg)
+    
+    if head_body != b"":
+        errmsg = f"Expected no body for HEAD, got {head_body!r}"
+        raise AssertionError(errmsg)
+    
+    if _content_lengths(head_started) != [str(len(get_body))]:
+        errmsg = f"Expected HEAD to declare the GET length {len(get_body)}, got {head_started.headers}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_wsgi_application_head_of_a_stream_declares_no_content_length():
+    """
+        Test that HEAD on a streamed resource declares no Content-Length:
+        the length GET sends is not known.
+    """
+    from ccai.webworks.routing.response import StreamingResponse
+    
+    def handler(request: Request) -> StreamingResponse:
+        return StreamingResponse(iter([b"one", b"two"]), media_type="text/plain")
+    
+    head_started, head_body = _serve_through_dispatcher("HEAD", "/resource", handler)
+    
+    if not head_started.status.startswith("200"):
+        errmsg = f"Expected 200, got '{head_started.status}'"
+        raise AssertionError(errmsg)
+    
+    if head_body != b"":
+        errmsg = f"Expected no body for HEAD, got {head_body!r}"
+        raise AssertionError(errmsg)
+    
+    if _content_lengths(head_started) != []:
+        errmsg = f"Expected no Content-Length for HEAD on a stream, got {head_started.headers}"
+        raise AssertionError(errmsg)
+    
+    return

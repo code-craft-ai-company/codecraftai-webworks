@@ -1256,11 +1256,16 @@ class HTTPProtocolHandler(asyncio.Protocol):
 
         if self._request_method == "HEAD" or is_bodyless:
             # The response carries headers only. A HEAD response still
-            # reports the length the matching GET would have had.
+            # reports the length the matching GET would have had: the one
+            # the application declared, or the length of the body it sent
+            # anyway. An empty body does not tell what GET would send -- the
+            # application may have left the body out -- so no length is
+            # made up from it.
             self._response_suppress_body = True
 
             if not is_bodyless and not has_content_length and not has_transfer_encoding and not more_body:
-                headers.append((b"content-length", str(len(first_body)).encode("ascii")))
+                if len(first_body) > 0:
+                    headers.append((b"content-length", str(len(first_body)).encode("ascii")))
 
         elif has_content_length or has_transfer_encoding:
             # The application declared the framing; the body is passed

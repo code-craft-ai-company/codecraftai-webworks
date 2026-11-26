@@ -1567,3 +1567,129 @@ def test_streaming_response_to_asgi_carries_its_content():
 
     assert events["body"]["body"] == b"chunk1chunk2", f"Unexpected body {events['body']['body']!r}"
     return
+
+
+def test_without_body_declares_the_length_of_the_body():
+    """
+        without_body declares the Content-Length the body would have had,
+        which is the only length a HEAD response may state.
+    """
+    response = Response(200, {"Content-Type": "text/plain"}, b"hello")
+
+    headless = response.without_body()
+
+    assert headless.body == b"", f"Expected an empty body, got {headless.body!r}"
+    assert headless.headers.get("Content-Length") == "5", \
+        f"Expected Content-Length 5, got {headless.headers.get('Content-Length')!r}"
+    assert "Content-Length" not in response.headers, \
+        f"Expected the original response to be left as it was, got {response.headers}"
+    return
+
+
+def test_without_body_declares_zero_for_an_empty_body():
+    """
+        An empty body is declared as empty: GET would send no bytes either.
+    """
+    response = Response(200, {"Content-Type": "text/plain"}, b"")
+
+    headless = response.without_body()
+
+    assert headless.headers.get("Content-Length") == "0", \
+        f"Expected Content-Length 0, got {headless.headers.get('Content-Length')!r}"
+    return
+
+
+def test_without_body_counts_text_as_utf8():
+    """
+        A text body is counted in the bytes it is sent as, not in characters.
+    """
+    response = Response(200, {"Content-Type": "text/plain; charset=utf-8"}, "h\u00e9llo")
+
+    headless = response.without_body()
+
+    assert headless.headers.get("Content-Length") == "6", \
+        f"Expected Content-Length 6, got {headless.headers.get('Content-Length')!r}"
+    return
+
+
+def test_without_body_keeps_a_declared_content_length():
+    """
+        A Content-Length the handler declared is kept, in whatever case the
+        header name was written.
+    """
+    response = Response(200, {"content-length": "1048576"}, b"")
+
+    headless = response.without_body()
+
+    assert headless.headers.get("content-length") == "1048576", \
+        f"Expected the declared length to be kept, got {headless.headers}"
+    assert "Content-Length" not in headless.headers, \
+        f"Expected no second Content-Length, got {headless.headers}"
+    return
+
+
+def test_without_body_declares_no_length_next_to_a_transfer_encoding():
+    """
+        A response that declares a Transfer-Encoding gets no Content-Length.
+    """
+    response = Response(200, {"Transfer-Encoding": "chunked"}, b"hello")
+
+    headless = response.without_body()
+
+    assert "Content-Length" not in headless.headers, \
+        f"Expected no Content-Length, got {headless.headers}"
+    return
+
+
+def test_without_body_declares_no_length_for_a_status_without_one():
+    """
+        204 and 304 responses and informational responses carry no
+        Content-Length of their own.
+    """
+    for status_code in (100, 204, 304):
+        response = Response(status_code)
+
+        headless = response.without_body()
+
+        assert "Content-Length" not in headless.headers, \
+            f"Expected no Content-Length for {status_code}, got {headless.headers}"
+    return
+
+
+def test_without_body_declares_no_length_for_a_stream():
+    """
+        The length of a stream is not known, and the stream is not read to
+        find it out.
+    """
+    produced = []
+
+    def generate():
+        for chunk in (b"one", b"two"):
+            produced.append(chunk)
+            yield chunk
+
+    response = StreamingResponse(generate(), media_type="text/plain")
+
+    headless = response.without_body()
+
+    assert len(produced) == 0, f"Expected the stream not to be read, it produced {produced}"
+    assert headless.body == b"", f"Expected an empty body, got {headless.body!r}"
+    assert "Content-Length" not in headless.headers, \
+        f"Expected no Content-Length for a stream, got {headless.headers}"
+    assert headless.headers.get("Content-Type") == "text/plain", \
+        f"Expected the headers to be kept, got {headless.headers}"
+    return
+
+
+def test_without_body_declares_the_length_of_a_collected_stream():
+    """
+        Once a stream has been collected through 'body', its length is known.
+    """
+    response = StreamingResponse(iter([b"chunk1", b"chunk2"]))
+    collected = response.body
+
+    headless = response.without_body()
+
+    assert headless.headers.get("Content-Length") == str(len(collected)), \
+        f"Expected Content-Length {len(collected)}, got {headless.headers.get('Content-Length')!r}"
+    return

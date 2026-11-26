@@ -412,6 +412,38 @@ def test_head_request_has_no_body():
 
 
 @removes_its_directories
+def test_head_request_declares_the_content_length_of_get():
+    """
+        A HEAD response reaches the client with the Content-Length of the
+        GET response, not the length of its own empty body.
+    """
+    _require_fork()
+
+    with _wsgi_server() as server:
+        get_status, get_headers, get_body = server.request("GET", "/hello")
+        head_status, head_headers, head_body = server.request("HEAD", "/hello")
+
+    if get_status != 200 or len(get_body) == 0:
+        errmsg = f"Expected 200 with a body for GET, got {get_status} {get_body!r}"
+        raise AssertionError(errmsg)
+
+    if head_status != 200 or head_body != b"":
+        errmsg = f"Expected 200 without a body for HEAD, got {head_status} {head_body!r}"
+        raise AssertionError(errmsg)
+
+    expected_length = str(len(get_body))
+
+    if head_headers.get_all("Content-Length") != [expected_length]:
+        errmsg = (
+            f"Expected HEAD to declare the one Content-Length {expected_length} of GET, "
+            f"got {head_headers.get_all('Content-Length')}"
+        )
+        raise AssertionError(errmsg)
+
+    return
+
+
+@removes_its_directories
 def test_streaming_response_is_not_buffered():
     """
         The first chunk of a streaming route arrives before the stream ends.

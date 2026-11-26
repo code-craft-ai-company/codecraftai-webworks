@@ -248,7 +248,10 @@ class WSGIApplication:
             )
         
         # Build WSGI response format
-        status, headers, body_iter = self._response_builder.build(response)
+        status, headers, body_iter = self._response_builder.build(
+            response,
+            request_method=environ.get("REQUEST_METHOD")
+        )
         
         # Wrap body in ResponseIterator for proper cleanup
         response_iterator = ResponseIterator(body_iter)

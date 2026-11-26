@@ -58,6 +58,12 @@ _FORBIDDEN_HEADER_CHARS: Tuple[str, ...] = ("\r", "\n", "\x00")
 # Secure attribute.
 _SECURE_COOKIE_PREFIXES: Tuple[str, ...] = ("__Host-", "__Secure-")
 
+# Status codes of responses that do not declare the length of a body: 204
+# has no body, and the Content-Length of a 304 is that of the representation
+# it stands for, which is not in the response. Informational (1xx) responses
+# are checked by range.
+_STATUS_CODES_WITHOUT_CONTENT_LENGTH: Tuple[int, ...] = (204, 304)
+
 
 def validate_header(name: Any, value: Any) -> None:
     """
@@ -404,15 +410,66 @@ class Response:
             Get a response with the status, headers and cookies of this one
             and no body -- the answer to a ``HEAD`` request.
 
+            The response declares the ``Content-Length`` the body would have
+            had, so a server does not make one up from the empty body: a
+            ``HEAD`` response may only state the length ``GET`` would send.
+            A ``Content-Length`` the response already declares is kept. None
+            is declared when the length is not known without producing the
+            body (a streaming response), when the response declares a
+            ``Transfer-Encoding``, or for a status that carries no length
+            (1xx, 204, 304).
+
             :returns: A new plain :class:`Response` with an empty body.
         """
+        headers = dict(self._headers)
+
+        declares_framing = False
+        for name in headers:
+            if name.lower() in ("content-length", "transfer-encoding"):
+                declares_framing = True
+                break
+
+        status_declares_length = True
+        if self._status_code >= 100 and self._status_code < 200:
+            status_declares_length = False
+        elif self._status_code in _STATUS_CODES_WITHOUT_CONTENT_LENGTH:
+            status_declares_length = False
+
+        if status_declares_length and not declares_framing:
+            body_length = self._get_known_body_length()
+
+            if body_length is not None:
+                headers["Content-Length"] = str(body_length)
+
         rtnval = Response(
             status_code=self._status_code,
-            headers=dict(self._headers),
+            headers=headers,
             body=b""
         )
         rtnval._cookies = self._cookies
         rtnval._raw_set_cookies = list(self._raw_set_cookies)
+
+        return rtnval
+
+    def _get_known_body_length(self) -> Optional[int]:
+        """
+            Get the number of bytes the body is sent as, when that is known
+            without producing the body.
+
+            :returns: The length of the body in bytes, or None when the body
+                      is of a type whose length on the wire is not known.
+        """
+        rtnval: Optional[int] = None
+
+        body = self._body
+
+        if isinstance(body, (bytes, bytearray)):
+            rtnval = len(body)
+        elif isinstance(body, memoryview):
+            rtnval = body.nbytes
+        elif isinstance(body, str):
+            # Text is sent as UTF-8
+            rtnval = len(body.encode("utf-8"))
 
         return rtnval
 
@@ -766,6 +823,24 @@ class StreamingResponse(Response):
         
         return rtnval
     
+    def _get_known_body_length(self) -> Optional[int]:
+        """
+            Get the number of bytes the body is sent as, when that is known
+            without producing the body.
+
+            The length of a stream is only known once it has been read to
+            its end, and it is not read to answer this.
+
+            :returns: The length of the collected body, or None while the
+                      content has not been collected.
+        """
+        rtnval: Optional[int] = None
+
+        if self._body_collected:
+            rtnval = len(self._body)
+
+        return rtnval
+
     def to_wsgi(self) -> Tuple[str, List[Tuple[str, str]], Iterable[bytes]]:
         """
             Convert to WSGI response format.

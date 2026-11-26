@@ -844,3 +844,78 @@ def test_build_passes_streaming_response_on_as_iterator():
         raise AssertionError(errmsg)
     
     return
+
+
+def test_build_declares_no_length_for_an_empty_body_in_answer_to_head():
+    """
+        Test that an empty body in answer to HEAD gets no Content-Length:
+        it does not tell what GET would send.
+    """
+    builder = ResponseBuilder()
+    response = FrameworkResponse(200, {"Content-Type": "text/plain"}, b"")
+    
+    _, headers, body_iter = builder.build(response, request_method="HEAD")
+    
+    if "Content-Length" in dict(headers):
+        errmsg = f"Expected no Content-Length for an empty HEAD body, got {headers}"
+        raise AssertionError(errmsg)
+    
+    if list(body_iter) != []:
+        errmsg = "Expected no body for HEAD"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_build_keeps_the_declared_length_in_answer_to_head():
+    """
+        Test that the Content-Length a HEAD response declares is the one sent.
+    """
+    builder = ResponseBuilder()
+    response = FrameworkResponse(200, {"Content-Type": "text/plain", "Content-Length": "30"}, b"")
+    
+    _, headers, _ = builder.build(response, request_method="head")
+    
+    lengths = [value for name, value in headers if name.lower() == "content-length"]
+    
+    if lengths != ["30"]:
+        errmsg = f"Expected the one declared Content-Length of 30, got {lengths}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_build_takes_the_length_from_a_body_sent_in_answer_to_head():
+    """
+        Test that a handler which did not leave the body out still gets its
+        length declared: that is the length GET sends.
+    """
+    builder = ResponseBuilder()
+    response = FrameworkResponse(200, {"Content-Type": "text/plain"}, b"hello")
+    
+    _, headers, _ = builder.build(response, request_method="HEAD")
+    
+    if dict(headers).get("Content-Length") != "5":
+        errmsg = f"Expected Content-Length 5, got {headers}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_build_declares_the_length_of_an_empty_body_for_other_methods():
+    """
+        Test that an empty body is still declared as empty when the request
+        is not HEAD, or its method is not given.
+    """
+    builder = ResponseBuilder()
+    
+    for request_method in (None, "GET", "POST"):
+        response = FrameworkResponse(200, {"Content-Type": "text/plain"}, b"")
+        
+        _, headers, _ = builder.build(response, request_method=request_method)
+        
+        if dict(headers).get("Content-Length") != "0":
+            errmsg = f"Expected Content-Length 0 for method {request_method}, got {headers}"
+            raise AssertionError(errmsg)
+    
+    return

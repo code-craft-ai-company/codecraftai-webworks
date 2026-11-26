@@ -1305,7 +1305,10 @@ class Dispatcher:
             Apply the rules that hold for every response.
 
             A response to ``HEAD`` carries the status and headers of the
-            ``GET`` response but never a body.
+            ``GET`` response but never a body. It declares the
+            ``Content-Length`` of the body ``GET`` would send when that is
+            known, and none when it is not (see
+            :meth:`Response.without_body`).
 
             :param request: The incoming Request.
             :param response: The response produced by the pipeline.
@@ -1317,8 +1320,22 @@ class Dispatcher:
         if request.method == "HEAD":
             if isinstance(response, Response):
                 rtnval = response.without_body()
+            elif isinstance(response, TemplateResponse):
+                # The page is rendered, so its length is known. It is sent
+                # as UTF-8.
+                rendered_body = response.body
+                if isinstance(rendered_body, str):
+                    rendered_body = rendered_body.encode("utf-8")
+
+                rendered = Response(
+                    status_code=response.status_code,
+                    headers=dict(response.headers),
+                    body=rendered_body
+                )
+                rtnval = rendered.without_body()
             elif hasattr(response, "status_code") and hasattr(response, "headers"):
-                # Template responses and other duck-typed shapes
+                # Streaming template responses and other duck-typed shapes:
+                # the length of the body is not known, so none is declared.
                 rtnval = Response(
                     status_code=response.status_code,
                     headers=dict(response.headers),

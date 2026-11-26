@@ -1611,6 +1611,159 @@ def test_dispatch_answers_head_from_get_handler_without_body():
     return
 
 
+def test_dispatch_head_declares_the_content_length_of_get():
+    """
+        A HEAD response declares the Content-Length the GET response has,
+        not the length of its own empty body.
+    """
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/health", ["GET"], create_test_handler({"status": "ok"})))
+    dispatcher = Dispatcher(router)
+
+    get_response = dispatcher.dispatch(Request(method="GET", path="/health"))
+    head_response = dispatcher.dispatch(Request(method="HEAD", path="/health"))
+
+    assert len(get_response.body) > 0, "Expected the GET response to have a body"
+    assert head_response.body == b"", f"A HEAD response must have no body, got {head_response.body!r}"
+    assert head_response.headers.get("Content-Length") == str(len(get_response.body)), \
+        f"Expected Content-Length {len(get_response.body)}, got {head_response.headers.get('Content-Length')!r}"
+    return
+
+
+def test_dispatch_head_of_an_error_declares_the_content_length_of_get():
+    """
+        The error response to HEAD on an unknown path declares the length
+        of the error body GET receives.
+    """
+    dispatcher = Dispatcher(Router())
+
+    get_response = dispatcher.dispatch(Request(method="GET", path="/missing"))
+    head_response = dispatcher.dispatch(Request(method="HEAD", path="/missing"))
+
+    assert head_response.status_code == 404, f"Expected 404, got {head_response.status_code}"
+    assert head_response.body == b"", f"A HEAD response must have no body, got {head_response.body!r}"
+    assert head_response.headers.get("Content-Length") == str(len(get_response.body)), \
+        f"Expected Content-Length {len(get_response.body)}, got {head_response.headers.get('Content-Length')!r}"
+    return
+
+
+def test_dispatch_head_keeps_the_content_length_a_handler_declared():
+    """
+        A Content-Length the GET handler declared is the one HEAD reports.
+    """
+    declared = Response(200, {"Content-Type": "application/octet-stream", "Content-Length": "4096"}, b"")
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/download", ["GET"], create_response_handler(declared)))
+    dispatcher = Dispatcher(router)
+
+    response = dispatcher.dispatch(Request(method="HEAD", path="/download"))
+
+    assert response.headers.get("Content-Length") == "4096", \
+        f"Expected the declared length, got {response.headers.get('Content-Length')!r}"
+    return
+
+
+def test_dispatch_head_of_a_stream_declares_no_content_length():
+    """
+        The length of a streamed GET body is not known, so HEAD declares
+        none and does not read the stream.
+    """
+    from ccai.webworks.routing.response import StreamingResponse
+
+    produced = []
+
+    def handler(request):
+        def generate():
+            for chunk in (b"one", b"two"):
+                produced.append(chunk)
+                yield chunk
+
+        return StreamingResponse(generate(), media_type="text/plain")
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/stream", ["GET"], handler))
+    dispatcher = Dispatcher(router)
+
+    response = dispatcher.dispatch(Request(method="HEAD", path="/stream"))
+
+    assert response.status_code == 200, f"Expected 200, got {response.status_code}"
+    assert len(produced) == 0, f"Expected the stream not to be read, it produced {produced}"
+    assert "Content-Length" not in response.headers, \
+        f"Expected no Content-Length for a stream, got {response.headers}"
+    return
+
+
+def test_dispatch_head_of_a_template_response_declares_its_length():
+    """
+        A rendered template is in hand, so HEAD declares its length in
+        bytes and keeps its Content-Type.
+    """
+    from ccai.webworks.templating.response import TemplateResponse
+
+    page = "<p>caf\u00e9</p>"
+
+    def handler(request):
+        return TemplateResponse(page)
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/page", ["GET"], handler))
+    dispatcher = Dispatcher(router)
+
+    response = dispatcher.dispatch(Request(method="HEAD", path="/page"))
+
+    expected_length = str(len(page.encode("utf-8")))
+
+    assert response.body == b"", f"A HEAD response must have no body, got {response.body!r}"
+    assert response.headers.get("Content-Length") == expected_length, \
+        f"Expected Content-Length {expected_length}, got {response.headers.get('Content-Length')!r}"
+    assert "text/html" in response.headers.get("Content-Type", ""), \
+        f"Expected the Content-Type of the page, got {response.headers}"
+    return
+
+
+def test_dispatch_head_of_a_streaming_template_declares_no_content_length():
+    """
+        A streaming template response has no known length, so HEAD
+        declares none.
+    """
+    from ccai.webworks.templating.response import StreamingTemplateResponse
+
+    def handler(request):
+        return StreamingTemplateResponse(iter(["<p>one</p>", "<p>two</p>"]))
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/page", ["GET"], handler))
+    dispatcher = Dispatcher(router)
+
+    response = dispatcher.dispatch(Request(method="HEAD", path="/page"))
+
+    assert response.status_code == 200, f"Expected 200, got {response.status_code}"
+    assert response.body == b"", f"A HEAD response must have no body, got {response.body!r}"
+    assert "Content-Length" not in response.headers, \
+        f"Expected no Content-Length for a streaming template, got {response.headers}"
+    return
+
+
+def test_dispatch_async_head_declares_the_content_length_of_get():
+    """
+        The async dispatch applies the same HEAD rule.
+    """
+    import asyncio
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/health", ["GET"], create_test_handler({"status": "ok"})))
+    dispatcher = Dispatcher(router)
+
+    get_response = asyncio.run(dispatcher.dispatch_async(Request(method="GET", path="/health")))
+    head_response = asyncio.run(dispatcher.dispatch_async(Request(method="HEAD", path="/health")))
+
+    assert head_response.body == b"", f"A HEAD response must have no body, got {head_response.body!r}"
+    assert head_response.headers.get("Content-Length") == str(len(get_response.body)), \
+        f"Expected Content-Length {len(get_response.body)}, got {head_response.headers.get('Content-Length')!r}"
+    return
+
+
 def test_dispatch_answers_options_with_allow_header():
     """
         OPTIONS on a route without an OPTIONS handler is answered 204 with
