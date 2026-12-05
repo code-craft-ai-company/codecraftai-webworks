@@ -671,15 +671,21 @@ def test_errors_outside_window_do_not_quarantine():
         MYT-018: errors are counted in a sliding window, so errors spread
         over a longer time than the window never quarantine an extension.
     """
-    import time
+    from unittest import mock
+
+    import ccai.webworks.extensibility.registry as registry_module
 
     registry = ExtensionRegistry(app_context=_FakeAppContext(), error_threshold=3, error_window_seconds=0.05)
     registry.register(_GoodExtension())
     registry.initialize_all()
 
-    for _ in range(6):
-        registry.record_error("good-ext")
-        time.sleep(0.03)
+    # A fake clock keeps the errors exactly 30 ms apart; time.monotonic on Windows ticks in
+    # about 15.6 ms steps, so real sleeps can land three errors inside the 50 ms window.
+    clock = {"now": 1000.0}
+    with mock.patch.object(registry_module.time, "monotonic", lambda: clock["now"]):
+        for _ in range(6):
+            registry.record_error("good-ext")
+            clock["now"] += 0.03
 
     state = registry.get_state("good-ext")
     if state is ExtensionState.QUARANTINED:
