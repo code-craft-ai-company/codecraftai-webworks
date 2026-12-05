@@ -371,6 +371,11 @@ class OAuth2UserAuthenticator(Protocol):
 # PKCE Utility Functions
 # =============================================================================
 
+#: RFC 7636 section 4.1: a code verifier is 43 to 128 characters long.
+PKCE_VERIFIER_MIN_LENGTH: int = 43
+PKCE_VERIFIER_MAX_LENGTH: int = 128
+
+
 def generate_code_verifier(length: int = 64) -> str:
     """
         Generate a PKCE code verifier.
@@ -385,7 +390,7 @@ def generate_code_verifier(length: int = 64) -> str:
         
         :raises ValueError: If length is not between 43 and 128.
     """
-    if length < 43 or length > 128:
+    if length < PKCE_VERIFIER_MIN_LENGTH or length > PKCE_VERIFIER_MAX_LENGTH:
         raise ValueError("Code verifier length must be between 43 and 128")
     
     # Use URL-safe base64 characters without padding
@@ -434,9 +439,13 @@ def verify_code_challenge(
         :returns: True if the code verifier matches the challenge, False
                   otherwise, including for a verifier or challenge that is
                   not a string of RFC 7636 unreserved characters
-                  (``[A-Za-z0-9-._~]``).
+                  (``[A-Za-z0-9-._~]``) and for a verifier shorter than 43
+                  or longer than 128 characters (RFC 7636 section 4.1).
     """
     if not isinstance(code_verifier, str) or not isinstance(code_challenge, str) or not isinstance(method, str):
+        return False
+    
+    if len(code_verifier) < PKCE_VERIFIER_MIN_LENGTH or len(code_verifier) > PKCE_VERIFIER_MAX_LENGTH:
         return False
     
     if _PKCE_UNRESERVED_PATTERN.fullmatch(code_verifier) is None:

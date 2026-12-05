@@ -522,9 +522,9 @@ def test_coerce_value_int_to_float():
 
 def test_coerce_value_float_to_int():
     """
-        Test that coerce_value converts float to int.
+        Test that coerce_value converts an integral float to int.
     """
-    result = coerce_value(42.9, int)
+    result = coerce_value(42.0, int)
     
     if result != 42:
         errmsg = f"Expected 42, got {result}"
@@ -532,6 +532,46 @@ def test_coerce_value_float_to_int():
     
     if not isinstance(result, int):
         errmsg = f"Expected int type, got {type(result)}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_coerce_value_non_integral_float_to_int_raises():
+    """
+        MYT-833: a float with a fractional part is rejected for an int
+        setting instead of being truncated (42.9 is not 42). NaN and the
+        infinities are rejected as well.
+    """
+    for value in (42.9, -0.5, float("nan"), float("inf"), float("-inf")):
+        raised = False
+        try:
+            result = coerce_value(value, int)
+        except ValueError:
+            raised = True
+
+        if not raised:
+            errmsg = f"Expected ValueError for {value!r} to int, got {result!r}"
+            raise AssertionError(errmsg)
+    
+    return
+
+
+def test_schema_validate_reports_non_integral_float_for_int_key():
+    """
+        MYT-833: validating 42.9 for an int key reports a type error.
+    """
+    schema = ConfigSchema()
+    schema.define("server.workers", int)
+
+    errors = schema.validate({"server": {"workers": 42.9}})
+
+    if len(errors) != 1:
+        errmsg = f"Expected 1 validation error, got {len(errors)}: {errors}"
+        raise AssertionError(errmsg)
+
+    if errors[0].constraint != "type":
+        errmsg = f"Expected 'type' constraint, got {errors[0].constraint}"
         raise AssertionError(errmsg)
     
     return

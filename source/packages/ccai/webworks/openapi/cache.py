@@ -15,6 +15,7 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
+import copy
 import time
 
 from typing import Any, Dict, Optional, Tuple
@@ -94,8 +95,10 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
 
         On the first call to :meth:`generate` the specification is built
         by the parent class and stored in a :class:`SpecificationCache`.
-        Subsequent calls return the cached copy until the cache is
-        invalidated.
+        Subsequent calls return a copy of the cached specification until
+        the cache is invalidated. Every call returns its own copy, so a
+        caller that edits the result does not change what later calls
+        return.
 
         In development mode the generator automatically detects when the
         endpoint registry has changed (any endpoint added, removed or moved,
@@ -132,16 +135,17 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
         """
             Generate the OpenAPI specification with caching support.
 
-            When the cache contains a valid entry it is returned directly.
-            Otherwise the specification is generated via the parent class,
-            stored in the cache, and then returned.
+            When the cache contains a valid entry a deep copy of it is
+            returned. Otherwise the specification is generated via the
+            parent class, stored in the cache, and a deep copy of it is
+            returned. The cached specification itself is never handed out.
 
             In development mode (``production_mode=False``) the endpoint
             registry is checked for changes before returning a cached value.
             If the registered endpoints have changed the cache is
             automatically invalidated.
 
-            :returns: The OpenAPI specification dictionary.
+            :returns: A copy of the OpenAPI specification dictionary.
         """
         # In development mode, detect registry changes and auto-invalidate
         if not self._spec_cache.production_mode:
@@ -149,7 +153,8 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
 
         cached = self._spec_cache.get()
         if cached is not None:
-            return cached
+            rtnval = copy.deepcopy(cached)
+            return rtnval
 
         # This cache decided the specification must be rebuilt (it expired,
         # was invalidated, or was never filled), so the parent generator's
@@ -160,7 +165,9 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
         self._spec_cache.set(spec)
         self._last_endpoint_count = self._get_endpoint_count()
         self._last_cache_key = self._build_cache_key()
-        return spec
+
+        rtnval = copy.deepcopy(spec)
+        return rtnval
 
     def refresh(self) -> None:
         """

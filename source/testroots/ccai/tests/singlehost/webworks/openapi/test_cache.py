@@ -98,6 +98,17 @@ def _create_default_info():
     return OpenAPIInfo(title="Test API", version="1.0.0")
 
 
+def _cached_entry(generator):
+    """
+        Return the specification object a CachedOpenAPIGenerator holds in
+        its cache. generate() hands out copies (MYT-839), so a test sees
+        whether the specification was rebuilt by whether this entry was
+        replaced.
+    """
+    rtnval = generator._spec_cache._cache
+    return rtnval
+
+
 def _create_sample_spec():
     """
         Create a sample specification dictionary for cache testing.
@@ -328,10 +339,19 @@ def test_cached_generator_returns_cached_on_second_call():
     )
 
     spec_1 = generator.generate()
+    entry_1 = _cached_entry(generator)
     spec_2 = generator.generate()
 
-    if spec_1 is not spec_2:
-        errmsg = "Expected same object reference from cached generate()"
+    if _cached_entry(generator) is not entry_1:
+        errmsg = "Expected the second generate() to be served from the cache"
+        raise AssertionError(errmsg)
+
+    if spec_1 != spec_2:
+        errmsg = "Expected equal specifications from the cached generate()"
+        raise AssertionError(errmsg)
+
+    if spec_1 is spec_2:
+        errmsg = "Expected each generate() to return its own copy (MYT-839)"
         raise AssertionError(errmsg)
 
     return
@@ -357,11 +377,12 @@ def test_cached_generator_refresh_invalidates_cache():
     )
 
     spec_1 = generator.generate()
+    entry_1 = _cached_entry(generator)
     generator.refresh()
     spec_2 = generator.generate()
 
-    if spec_1 is spec_2:
-        errmsg = "Expected different object after refresh(), got same reference"
+    if _cached_entry(generator) is entry_1:
+        errmsg = "Expected the specification to be rebuilt after refresh()"
         raise AssertionError(errmsg)
 
     if spec_1 != spec_2:
@@ -392,14 +413,19 @@ def test_cached_generator_production_mode():
     )
 
     spec_1 = generator.generate()
+    entry_1 = _cached_entry(generator)
 
     # Wait longer than TTL
     time.sleep(1.1)
 
     spec_2 = generator.generate()
 
-    if spec_1 is not spec_2:
-        errmsg = "Expected same cached object in production mode after TTL"
+    if _cached_entry(generator) is not entry_1:
+        errmsg = "Expected the cached specification to be kept in production mode after TTL"
+        raise AssertionError(errmsg)
+
+    if spec_1 != spec_2:
+        errmsg = "Expected an equal specification in production mode after TTL"
         raise AssertionError(errmsg)
 
     return
@@ -435,7 +461,8 @@ def test_cached_generator_auto_invalidates_on_registry_change():
         production_mode=False,
     )
 
-    spec_1 = generator.generate()
+    generator.generate()
+    entry_1 = _cached_entry(generator)
 
     # Add a second descriptor to simulate a registry change
     desc_2 = _create_mock_descriptor(
@@ -448,12 +475,13 @@ def test_cached_generator_auto_invalidates_on_registry_change():
 
     spec_2 = generator.generate()
 
-    # The cache should have been invalidated due to endpoint count change
-    if spec_1 is spec_2:
-        errmsg = (
-            "Expected different spec object after registry change, "
-            "got same reference"
-        )
+    # The cache should have been invalidated due to the registry change
+    if _cached_entry(generator) is entry_1:
+        errmsg = "Expected the specification to be rebuilt after a registry change"
+        raise AssertionError(errmsg)
+
+    if sorted(spec_2["paths"]) != ["/items", "/users"]:
+        errmsg = f"Expected paths ['/items', '/users'] after the change, got {sorted(spec_2['paths'])}"
         raise AssertionError(errmsg)
 
     return
@@ -489,6 +517,7 @@ def test_cached_generator_no_invalidation_in_production_mode():
     )
 
     spec_1 = generator.generate()
+    entry_1 = _cached_entry(generator)
 
     # Add a second descriptor
     desc_2 = _create_mock_descriptor(
@@ -502,11 +531,15 @@ def test_cached_generator_no_invalidation_in_production_mode():
     spec_2 = generator.generate()
 
     # In production mode the cache should NOT be invalidated
-    if spec_1 is not spec_2:
+    if _cached_entry(generator) is not entry_1:
         errmsg = (
-            "Expected same cached object in production mode despite "
-            "registry change"
+            "Expected the cached specification to be kept in production mode "
+            "despite registry change"
         )
+        raise AssertionError(errmsg)
+
+    if spec_1 != spec_2:
+        errmsg = "Expected an equal specification in production mode despite registry change"
         raise AssertionError(errmsg)
 
     return
@@ -532,15 +565,16 @@ def test_cached_generator_with_ttl():
         production_mode=False,
     )
 
-    spec_1 = generator.generate()
+    generator.generate()
+    entry_1 = _cached_entry(generator)
 
     # Wait for TTL to expire
     time.sleep(1.1)
 
-    spec_2 = generator.generate()
+    generator.generate()
 
-    if spec_1 is spec_2:
-        errmsg = "Expected different object after TTL expiry"
+    if _cached_entry(generator) is entry_1:
+        errmsg = "Expected the specification to be rebuilt after TTL expiry"
         raise AssertionError(errmsg)
 
     return
@@ -623,6 +657,53 @@ def test_cached_generator_sees_replaced_route():
 
     if paths != ["/b"]:
         errmsg = f"Cached spec still lists {paths} after /a was replaced by /b"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_cached_generator_result_edit_does_not_change_cache():
+    """
+        MYT-839: editing the specification generate() returned does not
+        change what later calls return.
+    """
+    registry = _MutableRegistry([_create_mock_descriptor(handler_name="handler_a", path="/a")])
+    generator = CachedOpenAPIGenerator(registry=registry, info=_create_default_info())
+
+    first = generator.generate()
+    first["paths"]["/injected"] = {}
+    first["info"]["title"] = "Edited"
+
+    second = generator.generate()
+    second["paths"].pop("/a")
+
+    third = generator.generate()
+
+    if sorted(third["paths"]) != ["/a"]:
+        errmsg = f"Edits to returned specifications leaked into the cache: paths {sorted(third['paths'])}"
+        raise AssertionError(errmsg)
+
+    if third["info"]["title"] != "Test API":
+        errmsg = f"Edits to returned specifications leaked into the cache: title {third['info']['title']!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_cached_generator_production_mode_returns_copies():
+    """
+        MYT-839: the production-mode cache hands out copies as well.
+    """
+    registry = _MutableRegistry([_create_mock_descriptor(handler_name="handler_a", path="/a")])
+    generator = CachedOpenAPIGenerator(registry=registry, info=_create_default_info(), production_mode=True)
+
+    first = generator.generate()
+    first["paths"].clear()
+
+    second = generator.generate()
+
+    if sorted(second["paths"]) != ["/a"]:
+        errmsg = f"Expected the cached specification unchanged, got paths {sorted(second['paths'])}"
         raise AssertionError(errmsg)
 
     return

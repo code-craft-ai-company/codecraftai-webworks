@@ -7,9 +7,15 @@
     capability querying, reload, and error tracking with quarantine.
 """
 
+import importlib
 import logging
+import os
 import random
+import shutil
 import string
+import sys
+import tempfile
+import textwrap
 
 from typing import Any, Dict, List, Optional
 
@@ -693,7 +699,8 @@ def test_registry_query_by_capability_returns_empty_for_no_match():
 
 def test_registry_reload_calls_deactivate_and_activate():
     """
-        Test that reload() calls deactivate() then activate().
+        Test that reload() deactivates the old instance and activates a
+        fresh instance of the reloaded class in its place (MYT-838).
     """
     app_ctx = _FakeAppContext()
     registry = ExtensionRegistry(app_context=app_ctx)
@@ -712,14 +719,143 @@ def test_registry_reload_calls_deactivate_and_activate():
         errmsg = "Expected deactivate_count to increment by 1"
         raise AssertionError(errmsg)
 
-    if ext.activate_count != initial_activate + 1:
-        errmsg = "Expected activate_count to increment by 1"
+    if ext.activate_count != initial_activate:
+        errmsg = "Expected the old instance not to be activated again"
+        raise AssertionError(errmsg)
+
+    new_ext = registry.get("tracking-ext")
+    if new_ext is ext:
+        errmsg = "Expected reload() to register a fresh instance"
+        raise AssertionError(errmsg)
+
+    if new_ext.activate_count != 1:
+        errmsg = "Expected the new instance to be activated once, got {}".format(new_ext.activate_count)
+        raise AssertionError(errmsg)
+
+    if new_ext.state is not ExtensionState.ACTIVE:
+        errmsg = "Expected the new instance in state ACTIVE, got {}".format(new_ext.state)
         raise AssertionError(errmsg)
 
     state = registry.get_state("tracking-ext")
     if state is not ExtensionState.ACTIVE:
         errmsg = "Expected state ACTIVE after reload, got {}".format(state)
         raise AssertionError(errmsg)
+
+    return
+
+
+_RELOAD_MODULE_TEMPLATE = textwrap.dedent("""
+    from ccai.webworks.extensibility.extension import Extension
+
+
+    class ReloadExt(Extension):
+        name = "reloadext"
+
+        def initialize(self, context):
+            super().initialize(context)
+            context.register_hook("before_request", self.on_before_request)
+            return
+
+        def on_before_request(self, *args, **kwargs):
+            return {gen}
+
+        def generation(self):
+            return {gen}
+""")
+
+
+def test_registry_reload_uses_reloaded_class():
+    """
+        MYT-838: reload() runs the new code of the reloaded module: the
+        registered extension is a fresh instance of the reloaded class, and
+        only its hook callbacks remain registered.
+    """
+    tmp_dir = tempfile.mkdtemp(prefix="ccai-reload-")
+    module_name = "ccai_reload_ext_{}".format(os.getpid())
+    module_path = os.path.join(tmp_dir, module_name + ".py")
+
+    sys.path.insert(0, tmp_dir)
+    try:
+        with open(module_path, "w", encoding="utf-8") as module_file:
+            module_file.write(_RELOAD_MODULE_TEMPLATE.format(gen=1))
+
+        module = importlib.import_module(module_name)
+
+        app_ctx = _FakeAppContext()
+        registry = ExtensionRegistry(app_context=app_ctx)
+        app_ctx.extension_registry = registry
+
+        old_ext = module.ReloadExt()
+        registry.register(old_ext)
+        registry.initialize_all()
+        registry.enable("reloadext")
+
+        if registry.get("reloadext").generation() != 1:
+            raise AssertionError("Expected generation 1 before the reload")
+
+        with open(module_path, "w", encoding="utf-8") as module_file:
+            module_file.write(_RELOAD_MODULE_TEMPLATE.format(gen=2))
+        # Make sure a cached bytecode file is not taken for the new source
+        stat = os.stat(module_path)
+        os.utime(module_path, (stat.st_atime + 5, stat.st_mtime + 5))
+        importlib.invalidate_caches()
+
+        registry.reload("reloadext")
+
+        new_ext = registry.get("reloadext")
+        if new_ext is old_ext:
+            raise AssertionError("Expected reload() to replace the extension instance")
+
+        if new_ext.generation() != 2:
+            errmsg = "Expected the reloaded code (generation 2), got generation {}".format(new_ext.generation())
+            raise AssertionError(errmsg)
+
+        state = registry.get_state("reloadext")
+        if state is not ExtensionState.ACTIVE:
+            raise AssertionError("Expected state ACTIVE after reload, got {}".format(state))
+
+        hook_owners = registry.hook_manager.get_execution_order("before_request")
+        if hook_owners != ["reloadext"]:
+            errmsg = "Expected only the new instance's hook registered, got {}".format(hook_owners)
+            raise AssertionError(errmsg)
+
+        if new_ext.context.frozen is not True:
+            raise AssertionError("Expected the new instance's context to be frozen")
+    finally:
+        sys.path.remove(tmp_dir)
+        sys.modules.pop(module_name, None)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return
+
+
+def test_registry_reload_class_not_found_sets_error():
+    """
+        MYT-838: an extension whose class cannot be found in the reloaded
+        module (a class defined inside a function) ends in ERROR and keeps
+        its old instance.
+    """
+
+    class _LocalExtension(Extension):
+        name = "local-ext"
+        version = "1.0.0"
+
+    app_ctx = _FakeAppContext()
+    registry = ExtensionRegistry(app_context=app_ctx)
+
+    ext = _LocalExtension()
+    registry.register(ext)
+    registry.initialize_all()
+    registry.enable("local-ext")
+
+    registry.reload("local-ext")
+
+    state = registry.get_state("local-ext")
+    if state is not ExtensionState.ERROR:
+        raise AssertionError("Expected state ERROR, got {}".format(state))
+
+    if registry.get("local-ext") is not ext:
+        raise AssertionError("Expected the old instance to stay registered")
 
     return
 
@@ -1192,7 +1328,8 @@ def test_property_28_extension_state_tracking():
 
 # Feature: extensibility, Property 29: Extension Reload Sequence
 # *For any* extension being reloaded, the framework SHALL call
-# deactivate(), reload the module, and call activate() in that order.
+# deactivate(), reload the module, and call activate() in that order
+# (activate() on a fresh instance of the reloaded class, MYT-838).
 # **Validates: Requirements 11.5**
 
 def test_property_29_extension_reload_sequence():
@@ -1220,14 +1357,20 @@ def test_property_29_extension_reload_sequence():
 
         registry.reload(ext_name)
 
-        # Deactivate should have been called once more
+        # Deactivate should have been called once more on the old instance
         if ext.deactivate_count != pre_deactivate + 1:
             errmsg = "Iteration {}: Expected deactivate_count to increment by 1".format(iteration)
             raise AssertionError(errmsg)
 
-        # Activate should have been called once more
-        if ext.activate_count != pre_activate + 1:
-            errmsg = "Iteration {}: Expected activate_count to increment by 1".format(iteration)
+        # The old instance is replaced, not activated again (MYT-838)
+        if ext.activate_count != pre_activate:
+            errmsg = "Iteration {}: Expected the old instance not to be activated again".format(iteration)
+            raise AssertionError(errmsg)
+
+        # A fresh instance is registered and activated once
+        new_ext = registry.get(ext_name)
+        if new_ext is ext or new_ext.activate_count != 1:
+            errmsg = "Iteration {}: Expected a fresh instance activated once".format(iteration)
             raise AssertionError(errmsg)
 
         # State should be ACTIVE after reload

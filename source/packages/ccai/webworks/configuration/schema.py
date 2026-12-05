@@ -384,6 +384,7 @@ def coerce_value(value: Any, target_type: Type) -> Any:
         Supported coercions:
         
         - str to int: "42" -> 42
+        - float to int: 42.0 -> 42; a non-integral float (42.9) is rejected
         - str to float: "3.14" -> 3.14
         - str to bool: "true", "yes", "1", "on" -> True; "false", "no", "0", "off" -> False
         - str to list: JSON parsing of array strings
@@ -444,6 +445,11 @@ def coerce_value(value: Any, target_type: Type) -> Any:
     # Numeric coercions
     if isinstance(value, (int, float)):
         if target_type is int:
+            # A float with a fractional part (42.9) is not an integer
+            # value; it is rejected rather than truncated. NaN and the
+            # infinities are rejected as well.
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError(f"Cannot coerce non-integral value {value!r} to int")
             return int(value)
         
         if target_type is float:
