@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-webworks"
-version = "1.8.1"
+version = "1.8.2"
 description = "Code Craft AI - WebWorks"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"

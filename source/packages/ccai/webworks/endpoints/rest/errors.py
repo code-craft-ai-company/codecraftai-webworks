@@ -15,10 +15,12 @@ __credits__ = []
 from typing import Any, Dict, Optional, Tuple, Type
 
 from ccai.webworks.endpoints.rest.models import (
+    BulkOperationResult,
     ErrorMapping,
     RESTError,
 )
-from ccai.webworks.endpoints.rest.exceptions import HTTPException, ValidationError
+from ccai.webworks.endpoints.rest.exceptions import BulkOperationError, HTTPException, ValidationError
+from ccai.webworks.endpoints.rest.serialization import to_json_compatible
 
 
 # Error codes for the HTTP statuses an exception can carry. A status that is
@@ -108,6 +110,146 @@ def get_http_exception_status(exception: Exception) -> Optional[int]:
     return status_code
 
 
+# The text a client is sent for an exception whose own text it may not see
+# (see get_client_exception_message). The same text the bulk operation
+# helper reports for an item that failed with such an exception.
+GENERIC_EXCEPTION_MESSAGE = "Item could not be processed"
+
+
+def get_client_exception_message(exception: Exception) -> str:
+    """
+        The text a client may be sent for an exception.
+
+        Only deliberate client errors keep their text: a
+        :class:`ValidationError` and a framework HTTP exception with a 4xx
+        status. Any other exception is described with
+        :data:`GENERIC_EXCEPTION_MESSAGE`, as a 5xx error is: its text can
+        carry internal data (SQL, paths). A traceback is never included.
+
+        Args:
+            exception: The exception to describe.
+
+        Returns:
+            The message text.
+    """
+    status_code = get_http_exception_status(exception)
+
+    if isinstance(exception, ValidationError):
+        rtnval = str(exception)
+    elif status_code is not None and status_code < 500:
+        rtnval = str(exception)
+    else:
+        rtnval = GENERIC_EXCEPTION_MESSAGE
+
+    return rtnval
+
+
+def bulk_result_to_json(result: BulkOperationResult) -> Dict[str, Any]:
+    """
+        The JSON form of a bulk operation result for an error response.
+
+        It has the layout of :meth:`BulkOperationResult.to_dict` (``succeeded``,
+        ``failed`` with each item's ``index``, ``item`` and ``error``, and the
+        counts), built only from dict, list, str, int, float, bool and None.
+        An exception found among the results, or given as an item's error, is
+        rendered as its message string (:func:`get_client_exception_message`),
+        never with its traceback.
+
+        Args:
+            result: The bulk operation result.
+
+        Returns:
+            The JSON-compatible dictionary.
+
+        Raises:
+            TypeError: If a value in the result has no JSON representation,
+                       as for any response (see :func:`to_json_compatible`).
+    """
+    failed = []
+    for item_error in result.failed:
+        failed.append({
+            "index": item_error.index,
+            "item": _to_client_json(item_error.item),
+            "error": _to_client_json(item_error.error),
+        })
+
+    rtnval: Dict[str, Any] = {
+        "succeeded": _to_client_json(result.succeeded),
+        "failed": failed,
+        "success_count": result.success_count,
+        "failure_count": result.failure_count,
+        "all_succeeded": result.all_succeeded,
+    }
+
+    return rtnval
+
+
+def _to_client_json(value: Any) -> Any:
+    """
+        Convert a value of a bulk result into its JSON form, an exception
+        into its client message.
+
+        Args:
+            value: The value to convert.
+
+        Returns:
+            The JSON-compatible value.
+    """
+    if isinstance(value, Exception):
+        rtnval = get_client_exception_message(value)
+    elif isinstance(value, dict):
+        converted: Dict[Any, Any] = {}
+        for key, item in value.items():
+            converted[key] = _to_client_json(item)
+        # The values are converted already; this converts the keys.
+        rtnval = to_json_compatible(converted)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        rtnval = [_to_client_json(item) for item in value]
+    else:
+        rtnval = to_json_compatible(value)
+
+    return rtnval
+
+
+class BulkOperationErrorMapping(ErrorMapping):
+    """
+        Error mapping for :class:`BulkOperationError`.
+
+        The REST error has the mapping's status and error code and the
+        exception's message, like any mapping, and carries under ``details``
+        what the client needs to know which items took effect:
+
+        - ``result``: the per-item result (:func:`bulk_result_to_json`), the
+          items applied before the failure and the failed item.
+        - ``rolled_back``: True when the applied items were undone.
+    """
+
+    def build_response(self, exception: Exception) -> RESTError:
+        """
+            Build the RESTError for a BulkOperationError.
+
+            Args:
+                exception: The BulkOperationError.
+
+            Returns:
+                RESTError with the result and the rolled_back flag in its
+                details.
+        """
+        rtnval = super().build_response(exception)
+
+        result_json: Optional[Dict[str, Any]] = None
+        result = getattr(exception, "result", None)
+        if isinstance(result, BulkOperationResult):
+            result_json = bulk_result_to_json(result)
+
+        rtnval.details = {
+            "result": result_json,
+            "rolled_back": bool(getattr(exception, "rolled_back", False)),
+        }
+
+        return rtnval
+
+
 class ErrorHandler:
     """
         Handles exceptions and converts them to REST error responses.
@@ -115,9 +257,10 @@ class ErrorHandler:
         The ErrorHandler provides a centralized mechanism for converting
         Python exceptions to standardized REST error responses. It supports:
         
-        - A default mapping for the framework's ValidationError; framework
-          HTTP exceptions (NotFound, BadRequest, Forbidden, ...) carry
-          their own status
+        - Default mappings for the framework's ValidationError (400) and
+          BulkOperationError (422, with the per-item result and the
+          rolled_back flag in ``details``); framework HTTP exceptions
+          (NotFound, BadRequest, Forbidden, ...) carry their own status
         - Custom error mappings registered at runtime
         - Endpoint-specific error maps that override global mappings
         - Production mode error hiding for 500 errors
@@ -143,6 +286,14 @@ class ErrorHandler:
             status_code=400,
             error_code="validation_error",
             message_template="Request validation failed"
+        ),
+        # An atomic bulk operation that failed and that the handler did not
+        # catch: the client is told which items failed and whether the
+        # applied ones were rolled back, not sent a generic 500.
+        BulkOperationError: BulkOperationErrorMapping(
+            status_code=422,
+            error_code="bulk_operation_failed",
+            message_template=None  # Use exception message
         ),
     }
     

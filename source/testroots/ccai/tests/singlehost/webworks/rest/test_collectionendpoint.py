@@ -1569,3 +1569,199 @@ def test_bulk_validation_error_keeps_its_message():
 
     if "email is already registered" not in str(error.message):
         raise AssertionError(f"Expected the validation message, got {error.message!r}")
+
+
+# =============================================================================
+# An uncaught BulkOperationError is answered 422 with the per-item result (D34)
+# =============================================================================
+
+from ccai.webworks.endpoints.rest.exceptions import ValidationError as RESTValidationError
+from ccai.webworks.endpoints.rest.models import ErrorMapping
+
+
+LEDGER_SECRET = '(psycopg2.errors.UniqueViolation) duplicate key "ledger_pkey" [SQL: INSERT INTO ledger ...]'
+
+
+class LedgerCollection(CollectionEndpoint):
+    """An atomic bulk collection whose bulk_create lets BulkOperationError propagate."""
+
+    resource_name = "ledger"
+    bulk_enabled = True
+    atomic_bulk = True
+
+    with_rollback = True
+    applied: List[Any] = []
+    rolled_back: List[Any] = []
+
+    def get(self, id):
+        return {"id": id}
+
+    def bulk_create(self, payloads):
+        cls = type(self)
+
+        def operation(index: int, item: Any) -> Any:
+            if item.get("fail"):
+                raise RuntimeError(LEDGER_SECRET)
+            cls.applied.append(item["name"])
+            return {"id": index + 100, "name": item["name"]}
+
+        def rollback(index: int, item: Any, result: Any) -> None:
+            cls.rolled_back.append(result["id"])
+            cls.applied.remove(item["name"])
+
+        if cls.with_rollback:
+            return self.execute_bulk_operation(payloads, operation, rollback=rollback)
+
+        return self.execute_bulk_operation(payloads, operation)
+
+
+def _serve_ledger(endpoint_class: type, method: str, body: Any):
+    """Register a ledger collection on a Router and dispatch one bulk request to it."""
+    endpoint_class.applied = []
+    endpoint_class.rolled_back = []
+
+    router = Router()
+    endpoint_class.register(router)
+
+    raw_body = json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+
+    response = Dispatcher(router).dispatch(Request(method, "/ledger/bulk", headers=headers, body=raw_body))
+    return response
+
+
+LEDGER_ITEMS = [{"name": "a"}, {"name": "b"}, {"name": "c", "fail": True}, {"name": "d"}]
+
+
+def test_served_atomic_bulk_failure_answers_422_with_the_result():
+    """D34: an atomic bulk failure the handler does not catch is a 422 carrying the per-item result."""
+    response = _serve_ledger(LedgerCollection, "POST", LEDGER_ITEMS)
+
+    if response.status_code != 422:
+        raise AssertionError(f"Expected 422, got {response.status_code}: {response.body!r}")
+
+    body = json.loads(response.body)
+
+    if body["error"] != "bulk_operation_failed":
+        raise AssertionError(f"Expected error 'bulk_operation_failed', got {body}")
+    if body["message"] != "Bulk operation failed: item 2 failed":
+        raise AssertionError(f"Unexpected message: {body['message']!r}")
+
+    result = body["details"]["result"]
+    expected_succeeded = [{"id": 100, "name": "a"}, {"id": 101, "name": "b"}]
+    if result["succeeded"] != expected_succeeded:
+        raise AssertionError(f"Expected succeeded {expected_succeeded}, got {result['succeeded']}")
+    if [failed["index"] for failed in result["failed"]] != [2]:
+        raise AssertionError(f"Expected the failed index [2], got {result['failed']}")
+    if result["failed"][0]["item"] != {"name": "c", "fail": True}:
+        raise AssertionError(f"Expected the failed item as sent, got {result['failed'][0]['item']}")
+    if result["failed"][0]["error"] != {"error": "operation_failed", "message": "Item could not be processed"}:
+        raise AssertionError(f"Unexpected item error: {result['failed'][0]['error']}")
+    if (result["success_count"], result["failure_count"], result["all_succeeded"]) != (2, 1, False):
+        raise AssertionError(f"Unexpected counts: {result}")
+
+
+def test_served_atomic_bulk_failure_reports_rolled_back_true():
+    """D34: the 422 body says the applied items were rolled back when the rollback callable undid them."""
+    response = _serve_ledger(LedgerCollection, "POST", LEDGER_ITEMS)
+    body = json.loads(response.body)
+
+    if body["details"]["rolled_back"] is not True:
+        raise AssertionError(f"Expected rolled_back true, got {body['details']}")
+    if LedgerCollection.rolled_back != [101, 100] or LedgerCollection.applied != []:
+        raise AssertionError(
+            f"Expected items 101 and 100 rolled back, got {LedgerCollection.rolled_back}, still applied {LedgerCollection.applied}"
+        )
+
+
+def test_served_atomic_bulk_failure_reports_rolled_back_false():
+    """D34: without a rollback callable the 422 body says the applied items were not rolled back."""
+
+    class UnrolledLedgerCollection(LedgerCollection):
+        with_rollback = False
+
+    response = _serve_ledger(UnrolledLedgerCollection, "POST", LEDGER_ITEMS)
+
+    if response.status_code != 422:
+        raise AssertionError(f"Expected 422, got {response.status_code}: {response.body!r}")
+
+    body = json.loads(response.body)
+    if body["details"]["rolled_back"] is not False:
+        raise AssertionError(f"Expected rolled_back false, got {body['details']}")
+    if UnrolledLedgerCollection.applied != ["a", "b"]:
+        raise AssertionError(f"Expected items a and b left applied, got {UnrolledLedgerCollection.applied}")
+
+
+def test_served_atomic_bulk_failure_body_has_no_exception_text_or_traceback():
+    """D34: the 422 body carries neither the failed item's exception text nor a traceback."""
+    response = _serve_ledger(LedgerCollection, "POST", LEDGER_ITEMS)
+    text = response.body.decode("utf-8")
+
+    for leaked in ("INSERT INTO ledger", "RuntimeError", "Traceback"):
+        if leaked in text:
+            raise AssertionError(f"{leaked!r} returned to the client: {text}")
+
+
+def test_served_bulk_operation_error_renders_exceptions_as_message_strings():
+    """
+        D34: a BulkOperationError raised by a handler with exceptions in its
+        result is answered with JSON: a client error keeps its message, any
+        other exception becomes the generic message.
+    """
+
+    class HandRolledLedgerCollection(LedgerCollection):
+
+        def bulk_create(self, payloads):
+            result = BulkOperationResult(
+                succeeded=[{"id": 100, "warning": RuntimeError(LEDGER_SECRET)}],
+                failed=[
+                    BulkItemError(index=1, item=payloads[1], error=RESTValidationError(message="quantity must be positive")),
+                    BulkItemError(index=2, item=payloads[2], error=RuntimeError(LEDGER_SECRET)),
+                ],
+            )
+            raise BulkOperationError(message="Ledger import failed", result=result, rolled_back=False)
+
+    response = _serve_ledger(HandRolledLedgerCollection, "POST", LEDGER_ITEMS)
+
+    if response.status_code != 422:
+        raise AssertionError(f"Expected 422, got {response.status_code}: {response.body!r}")
+
+    body = json.loads(response.body)
+    result = body["details"]["result"]
+
+    if result["succeeded"] != [{"id": 100, "warning": "Item could not be processed"}]:
+        raise AssertionError(f"Expected the exception in succeeded as the generic message, got {result['succeeded']}")
+    if [failed["error"] for failed in result["failed"]] != ["quantity must be positive", "Item could not be processed"]:
+        raise AssertionError(f"Expected the item errors as message strings, got {result['failed']}")
+    if "INSERT INTO ledger" in response.body.decode("utf-8"):
+        raise AssertionError(f"Internal exception text returned to the client: {response.body!r}")
+
+
+def test_served_bulk_operation_error_endpoint_error_map_still_wins():
+    """D34: an endpoint's own error_map entry for BulkOperationError takes precedence over the 422 default."""
+
+    class ConflictLedgerCollection(LedgerCollection):
+        error_map = {
+            BulkOperationError: ErrorMapping(status_code=409, error_code="conflict", message_template="Ledger conflict"),
+        }
+
+    response = _serve_ledger(ConflictLedgerCollection, "POST", LEDGER_ITEMS)
+
+    if response.status_code != 409:
+        raise AssertionError(f"Expected the endpoint's 409, got {response.status_code}: {response.body!r}")
+    if json.loads(response.body)["message"] != "Ledger conflict":
+        raise AssertionError(f"Expected the endpoint's message, got {response.body!r}")
+
+
+def test_served_non_atomic_bulk_failure_still_answers_200():
+    """D34: a non-atomic bulk request with a failed item still reports its per-item result with 200."""
+
+    class LenientLedgerCollection(LedgerCollection):
+        atomic_bulk = False
+
+    response = _serve_ledger(LenientLedgerCollection, "POST", LEDGER_ITEMS)
+
+    if response.status_code != 200:
+        raise AssertionError(f"Expected 200, got {response.status_code}: {response.body!r}")
+    if json.loads(response.body)["failure_count"] != 1:
+        raise AssertionError(f"Expected one failed item, got {response.body!r}")
