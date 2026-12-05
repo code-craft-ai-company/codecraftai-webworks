@@ -1456,3 +1456,26 @@ def test_token_rejects_body_that_is_not_an_object():
         "Expected invalid_request, got {!r}".format(response["body"])
 
     return
+
+
+def test_verify_pkce_rejects_verifier_outside_rfc7636_length():
+    """
+        MYT-832: the token endpoint's PKCE check rejects a verifier shorter
+        than 43 or longer than 128 characters even when it matches the
+        stored challenge.
+    """
+    from ccai.webworks.authentication.blueprints.oauth2 import _verify_pkce
+
+    for length, expected in ((42, False), (43, True), (128, True), (129, False)):
+        verifier = "a" * length
+        s256_challenge = urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+        plain_result = _verify_pkce(verifier, verifier, "plain")
+        s256_result = _verify_pkce(verifier, s256_challenge, "S256")
+
+        assert plain_result is expected, \
+            "Expected {} for a {}-character plain verifier, got {}".format(expected, length, plain_result)
+        assert s256_result is expected, \
+            "Expected {} for a {}-character S256 verifier, got {}".format(expected, length, s256_result)
+
+    return

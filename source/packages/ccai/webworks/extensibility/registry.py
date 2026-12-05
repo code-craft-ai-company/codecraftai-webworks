@@ -363,36 +363,7 @@ class ExtensionRegistry:
         for ext_name in ordered_names:
             extension = self._extensions[ext_name]
 
-            # Load extension-specific config from app context
-            app_config = None
-            if hasattr(self._app_context, 'config'):
-                app_config = self._app_context.config
-
-            ext_config = load_extension_config(ext_name, app_config)
-
-            # Look up the manifest config_schema if available
-            config_schema = None
-            manifest = getattr(extension, '_manifest', None)
-            if manifest is not None:
-                config_schema = getattr(manifest, 'config_schema', None)
-
-            # Apply defaults from schema
-            ext_config = apply_config_defaults(ext_config, config_schema)
-
-            # Apply environment variable overrides
-            ext_config = apply_env_overrides(ext_name, ext_config, config_schema)
-
-            # Validate configuration against schema
-            validate_extension_config(ext_name, ext_config, config_schema)
-
-            # Every context shares the registry's service map, so a
-            # service registered by one extension is found by the others.
-            context = ExtensionContext(
-                extension_name=ext_name,
-                app_context=self._app_context,
-                config=ext_config,
-                services=self._services
-            )
+            context = self._create_context(ext_name, extension)
             self._contexts[ext_name] = context
 
             try:
@@ -414,6 +385,50 @@ class ExtensionRegistry:
             context.freeze()
 
         return
+
+    def _create_context(self, ext_name: str, extension: 'Extension') -> ExtensionContext:
+        """
+            Create the context an extension is initialized with: its
+            configuration from the application configuration, with the
+            manifest schema's defaults and the environment overrides
+            applied, validated against the schema.
+
+            :param ext_name: The extension name.
+            :param extension: The extension instance.
+
+            :returns: The new (unfrozen) extension context.
+        """
+        # Load extension-specific config from app context
+        app_config = None
+        if hasattr(self._app_context, 'config'):
+            app_config = self._app_context.config
+
+        ext_config = load_extension_config(ext_name, app_config)
+
+        # Look up the manifest config_schema if available
+        config_schema = None
+        manifest = getattr(extension, '_manifest', None)
+        if manifest is not None:
+            config_schema = getattr(manifest, 'config_schema', None)
+
+        # Apply defaults from schema
+        ext_config = apply_config_defaults(ext_config, config_schema)
+
+        # Apply environment variable overrides
+        ext_config = apply_env_overrides(ext_name, ext_config, config_schema)
+
+        # Validate configuration against schema
+        validate_extension_config(ext_name, ext_config, config_schema)
+
+        # Every context shares the registry's service map, so a
+        # service registered by one extension is found by the others.
+        rtnval = ExtensionContext(
+            extension_name=ext_name,
+            app_context=self._app_context,
+            config=ext_config,
+            services=self._services
+        )
+        return rtnval
 
     def initialized_names(self) -> List[str]:
         """
@@ -609,7 +624,17 @@ class ExtensionRegistry:
             Hot-reload an extension.
 
             Calls deactivate() on the extension, reloads the module
-            containing the extension class, and calls activate().
+            containing the extension class, and replaces the extension with
+            a fresh instance of the class from the reloaded module: the old
+            instance's hook callbacks are unregistered, the new instance is
+            initialized with a new context (and the manifest of the old
+            one), registered under the same name and activated. The old
+            instance is not used again.
+
+            A failure in any step is logged and leaves the extension in the
+            ERROR state. The class must be reachable by its qualified name
+            in the reloaded module, and the new instance must keep the
+            extension's name.
 
             :param name: The extension name.
 
@@ -636,11 +661,21 @@ class ExtensionRegistry:
             self._extension_states[name] = ExtensionState.ERROR
             return
 
-        # Step 2: Reload the module
-        ext_module = type(extension).__module__
+        # Step 2: Reload the module and create a fresh instance of the
+        # extension class from it
+        ext_class = type(extension)
         try:
-            module = importlib.import_module(ext_module)
-            importlib.reload(module)
+            module = importlib.import_module(ext_class.__module__)
+            module = importlib.reload(module)
+
+            reloaded_class: Any = module
+            for attr_name in ext_class.__qualname__.split("."):
+                reloaded_class = getattr(reloaded_class, attr_name)
+
+            new_extension = reloaded_class()
+            manifest = getattr(extension, '_manifest', None)
+            if manifest is not None:
+                new_extension.attach_manifest(manifest)
         except Exception as err:
             tb_str = traceback.format_exc()
             logger.error(
@@ -650,7 +685,37 @@ class ExtensionRegistry:
             self._extension_states[name] = ExtensionState.ERROR
             return
 
-        # Step 3: Activate
+        if new_extension.name != name:
+            logger.error(
+                "Extension '%s' failed during module reload: the reloaded class '%s' is named '%s'",
+                name, ext_class.__qualname__, new_extension.name
+            )
+            self._extension_states[name] = ExtensionState.ERROR
+            return
+
+        # Step 3: Replace the old instance: drop its hook callbacks and
+        # initialize the new instance with a fresh context
+        self._hook_manager.unregister_extension(name)
+        self._extensions[name] = new_extension
+        extension = new_extension
+
+        context = self._create_context(name, extension)
+        self._contexts[name] = context
+        try:
+            extension.initialize(context)
+            self._extension_states[name] = ExtensionState.INITIALIZED
+        except Exception as err:
+            tb_str = traceback.format_exc()
+            logger.error(
+                "Extension '%s' failed during initialization in reload: %s\n%s",
+                name, err, tb_str
+            )
+            self._extension_states[name] = ExtensionState.ERROR
+            return
+        finally:
+            context.freeze()
+
+        # Step 4: Activate
         try:
             extension.activate()
             self._extension_states[name] = ExtensionState.ACTIVE

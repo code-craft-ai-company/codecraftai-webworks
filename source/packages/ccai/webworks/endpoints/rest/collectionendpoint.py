@@ -61,8 +61,11 @@ class CollectionEndpoint(ResourceEndpoint):
                          Only sort parameters matching these names will be
                          accepted.
             bulk_enabled: Whether bulk operations are enabled. Default is False.
-            atomic_bulk: Whether bulk operations should be atomic (rollback
-                         all on any failure). Default is False.
+            atomic_bulk: Whether bulk operations should be atomic (stop at
+                         the first failure and roll back the items already
+                         applied). It is the default of the ``atomic``
+                         argument of :meth:`execute_bulk_operation`, which
+                         bulk handlers use. Default is False.
     """
     
     # Pagination configuration
@@ -327,7 +330,8 @@ class CollectionEndpoint(ResourceEndpoint):
         items: List[Any],
         operation: Callable[[int, Any], Any],
         validate: Optional[Callable[[int, Any], Optional[RESTError]]] = None,
-        atomic: bool = False
+        atomic: Optional[bool] = None,
+        rollback: Optional[Callable[[int, Any, Any], None]] = None
     ) -> BulkOperationResult:
         """
             Execute a bulk operation with validation-first processing.
@@ -336,8 +340,17 @@ class CollectionEndpoint(ResourceEndpoint):
             with the following features:
             
             - Validation-first: All items are validated before any are processed
-            - Atomic mode: If atomic=True, all changes are rolled back on any failure
+            - Atomic mode: processing stops at the first item that fails, the
+              items already applied are rolled back and BulkOperationError
+              is raised; no item after the failed one is processed
             - Per-item error tracking: Each failed item includes its index and error
+            
+            In atomic mode ``rollback`` is called once for every item applied
+            before the failure, most recent first, with ``(index, item,
+            result)``. Without ``rollback`` nothing is undone here and the
+            caller rolls back the items in the raised error's
+            ``result.succeeded`` (for example by not committing its
+            transaction). An exception raised by ``rollback`` propagates.
             
             Args:
                 items: List of items to process.
@@ -345,14 +358,23 @@ class CollectionEndpoint(ResourceEndpoint):
                            Should raise an exception on failure.
                 validate: Optional callable that takes (index, item) and returns
                           a RESTError if validation fails, or None if valid.
-                atomic: If True, raise an exception on any failure to trigger rollback.
+                atomic: If True, stop at the first failure and roll back.
+                        None (the default) uses the class's ``atomic_bulk``.
+                rollback: Optional callable that undoes one applied item,
+                          taking (index, item, result). Used in atomic mode.
             
             Returns:
                 BulkOperationResult with succeeded and failed items.
             
             Raises:
-                BulkOperationError: If atomic=True and any item fails.
+                BulkOperationError: In atomic mode, when an item fails. Its
+                    ``result`` holds the results of the items applied before
+                    the failure and the failed item; its ``rolled_back`` is
+                    True when ``rollback`` undid them.
         """
+        if atomic is None:
+            atomic = cls.atomic_bulk
+
         succeeded: List[Any] = []
         failed: List[BulkItemError] = []
         
@@ -378,7 +400,8 @@ class CollectionEndpoint(ResourceEndpoint):
                     failed=validation_errors
                 )
         
-        # Phase 2: Process all items
+        # Phase 2: Process the items. In atomic mode processing stops at
+        # the first failure: no later item is applied.
         processed_results: List[Tuple[int, Any, Optional[Any], Optional[RESTError]]] = []
         
         for index, item in enumerate(items):
@@ -399,15 +422,23 @@ class CollectionEndpoint(ResourceEndpoint):
                     item=item,
                     error=error
                 ))
+                if atomic:
+                    break
         
-        # Phase 3: Handle atomic mode - if any failures, we need to indicate rollback
+        # Phase 3: Atomic mode - undo the items applied before the failure,
+        # most recent first, and tell the caller the operation failed.
         if atomic and failed:
-            # In atomic mode, if any item failed, we should rollback all changes
-            # The caller is responsible for implementing the actual rollback
-            # We raise an exception to signal that rollback is needed
+            rolled_back = False
+            if rollback is not None:
+                for index, item, result, error in reversed(processed_results):
+                    if error is None:
+                        rollback(index, item, result)
+                rolled_back = True
+        
             raise BulkOperationError(
-                message=f"Bulk operation failed: {len(failed)} items failed",
-                result=BulkOperationResult(succeeded=succeeded, failed=failed)
+                message=f"Bulk operation failed: item {failed[0].index} failed",
+                result=BulkOperationResult(succeeded=succeeded, failed=failed),
+                rolled_back=rolled_back
             )
         
         return BulkOperationResult(succeeded=succeeded, failed=failed)
@@ -699,26 +730,31 @@ class BulkOperationError(Exception):
     """
         Exception raised when a bulk operation fails in atomic mode.
         
-        This exception is raised when atomic_bulk=True and any item in
-        the bulk operation fails. It contains the partial result with
-        both succeeded and failed items, allowing the caller to implement
-        rollback logic.
+        This exception is raised when atomic_bulk=True and an item in
+        the bulk operation fails. Processing stopped at that item. The
+        result holds the items applied before it (``succeeded``) and the
+        failed item (``failed``); ``rolled_back`` tells whether the
+        applied items were already undone through the ``rollback``
+        callable, or whether the caller must undo them.
         
         Attributes:
             message: Human-readable description of the failure.
             result: BulkOperationResult containing succeeded and failed items.
+            rolled_back: True when the succeeded items have been rolled back.
     """
     
-    def __init__(self, message: str, result: BulkOperationResult):
+    def __init__(self, message: str, result: BulkOperationResult, rolled_back: bool = False):
         """
             Initialize a BulkOperationError.
             
             Args:
                 message: Human-readable description of the failure.
                 result: BulkOperationResult containing succeeded and failed items.
+                rolled_back: True when the succeeded items have been rolled back.
         """
         self.message = message
         self.result = result
+        self.rolled_back = rolled_back
         super().__init__(message)
 
 

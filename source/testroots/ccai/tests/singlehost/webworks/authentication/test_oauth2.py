@@ -457,7 +457,8 @@ def test_verify_code_challenge_plain():
     """
         Test verifying code challenge with plain method.
     """
-    verifier = "test_verifier_string"
+    # RFC 7636 verifiers are 43-128 characters (MYT-832)
+    verifier = "test_verifier_string_" + "a" * 22
     challenge = verifier  # Plain method
     
     result = verify_code_challenge(verifier, challenge, "plain")
@@ -473,7 +474,8 @@ def test_verify_code_challenge_s256():
     """
         Test verifying code challenge with S256 method.
     """
-    verifier = "test_verifier_string"
+    # RFC 7636 verifiers are 43-128 characters (MYT-832)
+    verifier = "test_verifier_string_" + "a" * 22
     challenge = generate_code_challenge(verifier, PKCEMethod.S256)
     
     result = verify_code_challenge(verifier, challenge, "S256")
@@ -489,10 +491,12 @@ def test_verify_code_challenge_wrong_verifier():
     """
         Test that wrong verifier fails verification.
     """
-    verifier = "correct_verifier"
+    # RFC 7636 verifiers are 43-128 characters (MYT-832); the wrong
+    # verifier is valid in form, so only the mismatch fails it
+    verifier = "correct_verifier_" + "a" * 26
     challenge = generate_code_challenge(verifier, PKCEMethod.S256)
     
-    result = verify_code_challenge("wrong_verifier", challenge, "S256")
+    result = verify_code_challenge("wrong_verifier_" + "a" * 28, challenge, "S256")
     
     if result:
         errmsg = "Expected verification to fail for wrong verifier"
@@ -1818,6 +1822,49 @@ def test_code_is_single_use_even_after_a_failed_exchange():
 
     if token is not None:
         raise AssertionError("A code was redeemed after a failed exchange had used it")
+
+    return
+
+
+def test_short_code_verifier_is_rejected():
+    """
+        MYT-832: a verifier shorter than the RFC 7636 minimum of 43
+        characters fails verification even when it matches the challenge.
+    """
+    for method, pkce_method in (("plain", PKCEMethod.PLAIN), ("S256", PKCEMethod.S256)):
+        verifier = "a" * 42
+        challenge = generate_code_challenge(verifier, pkce_method)
+
+        if verify_code_challenge(verifier, challenge, method) is not False:
+            errmsg = "Expected a 42-character verifier to be rejected for {}".format(method)
+            raise AssertionError(errmsg)
+
+        verifier = "a" * 43
+        challenge = generate_code_challenge(verifier, pkce_method)
+
+        if verify_code_challenge(verifier, challenge, method) is not True:
+            errmsg = "Expected a 43-character verifier to be accepted for {}".format(method)
+            raise AssertionError(errmsg)
+
+    return
+
+
+def test_long_code_verifier_is_rejected():
+    """
+        MYT-832: a verifier longer than the RFC 7636 maximum of 128
+        characters fails verification.
+    """
+    verifier = "a" * 129
+    challenge = generate_code_challenge(verifier, PKCEMethod.S256)
+
+    if verify_code_challenge(verifier, challenge, "S256") is not False:
+        raise AssertionError("Expected a 129-character verifier to be rejected")
+
+    verifier = "a" * 128
+    challenge = generate_code_challenge(verifier, PKCEMethod.S256)
+
+    if verify_code_challenge(verifier, challenge, "S256") is not True:
+        raise AssertionError("Expected a 128-character verifier to be accepted")
 
     return
 

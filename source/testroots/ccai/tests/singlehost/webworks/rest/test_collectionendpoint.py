@@ -854,25 +854,144 @@ def test_execute_bulk_operation_validation_first():
 def test_execute_bulk_operation_atomic_raises_on_failure():
     """Verify execute_bulk_operation raises BulkOperationError in atomic mode."""
     items = [1, 2, 3]
-    
+
     def operation(index: int, item: Any) -> Any:
         if item == 2:
             raise ValueError("Item 2 failed")
         return item * 2
-    
+
     raised = False
     try:
         CollectionEndpoint.execute_bulk_operation(items, operation, atomic=True)
     except BulkOperationError as e:
         raised = True
-        # Items 1 and 3 succeed, item 2 fails
-        if e.result.success_count != 2:
-            raise AssertionError(f"Expected 2 succeeded, got {e.result.success_count}")
+        # Item 1 succeeds, item 2 fails and processing stops: item 3 is
+        # never applied (MYT-836)
+        if e.result.success_count != 1:
+            raise AssertionError(f"Expected 1 succeeded, got {e.result.success_count}")
         if e.result.failure_count != 1:
             raise AssertionError(f"Expected 1 failed, got {e.result.failure_count}")
-    
+        if e.rolled_back is not False:
+            raise AssertionError("Expected rolled_back False when no rollback callable was given")
+
     if not raised:
         raise AssertionError("Expected BulkOperationError to be raised")
+
+
+def test_execute_bulk_operation_atomic_stops_at_first_failure():
+    """
+        MYT-836: atomic mode stops at the first failing item; no later item
+        is applied.
+    """
+    calls = []
+
+    def operation(index: int, item: Any) -> Any:
+        calls.append(index)
+        if index == 0:
+            raise ValueError("bad item")
+        return item
+
+    raised = False
+    try:
+        CollectionEndpoint.execute_bulk_operation([1, 2, 3, 4], operation, atomic=True)
+    except BulkOperationError:
+        raised = True
+
+    if not raised:
+        raise AssertionError("Expected BulkOperationError to be raised")
+    if calls != [0]:
+        raise AssertionError(f"Atomic bulk ran items {calls} after item 0 failed")
+
+
+def test_execute_bulk_operation_atomic_rolls_back_applied_items():
+    """
+        MYT-836: atomic mode rolls back the items applied before the
+        failure, most recent first, and reports that it did.
+    """
+    applied = []
+    rolled_back = []
+
+    def operation(index: int, item: Any) -> Any:
+        if index == 2:
+            raise ValueError("bad item")
+        applied.append(item)
+        return item * 10
+
+    def rollback(index: int, item: Any, result: Any) -> None:
+        rolled_back.append((index, item, result))
+        applied.remove(item)
+
+    raised = None
+    try:
+        CollectionEndpoint.execute_bulk_operation([1, 2, 3, 4], operation, atomic=True, rollback=rollback)
+    except BulkOperationError as e:
+        raised = e
+
+    if raised is None:
+        raise AssertionError("Expected BulkOperationError to be raised")
+    if rolled_back != [(1, 2, 20), (0, 1, 10)]:
+        raise AssertionError(f"Expected items 1 and 0 rolled back in reverse order, got {rolled_back}")
+    if applied != []:
+        raise AssertionError(f"Expected nothing left applied after rollback, got {applied}")
+    if raised.rolled_back is not True:
+        raise AssertionError("Expected rolled_back True after the rollback callable ran")
+    if [item_error.index for item_error in raised.result.failed] != [2]:
+        raise AssertionError(f"Expected the failed item index [2], got {raised.result.failed}")
+
+
+def test_execute_bulk_operation_non_atomic_ignores_rollback():
+    """Verify the rollback callable is not used outside atomic mode."""
+    rolled_back = []
+
+    def operation(index: int, item: Any) -> Any:
+        if index == 1:
+            raise ValueError("bad item")
+        return item
+
+    def rollback(index: int, item: Any, result: Any) -> None:
+        rolled_back.append(index)
+
+    result = CollectionEndpoint.execute_bulk_operation([1, 2, 3], operation, rollback=rollback)
+
+    if result.success_count != 2 or result.failure_count != 1:
+        raise AssertionError(f"Expected 2 succeeded and 1 failed, got {result.success_count}/{result.failure_count}")
+    if rolled_back != []:
+        raise AssertionError(f"Expected no rollback outside atomic mode, got {rolled_back}")
+
+
+def test_execute_bulk_operation_atomic_defaults_to_atomic_bulk():
+    """
+        MYT-836: the class's atomic_bulk setting is the default of the
+        atomic argument.
+    """
+
+    class AtomicEndpoint(CollectionEndpoint):
+        atomic_bulk = True
+
+    calls = []
+
+    def operation(index: int, item: Any) -> Any:
+        calls.append(index)
+        if index == 0:
+            raise ValueError("bad item")
+        return item
+
+    raised = False
+    try:
+        AtomicEndpoint.execute_bulk_operation([1, 2, 3], operation)
+    except BulkOperationError:
+        raised = True
+
+    if not raised:
+        raise AssertionError("Expected BulkOperationError from an endpoint with atomic_bulk = True")
+    if calls != [0]:
+        raise AssertionError(f"Expected processing to stop at item 0, got {calls}")
+
+    # atomic=False still overrides the class setting
+    calls.clear()
+    result = AtomicEndpoint.execute_bulk_operation([1, 2, 3], operation, atomic=False)
+    if calls != [0, 1, 2] or result.failure_count != 1:
+        raise AssertionError(f"Expected all items processed with atomic=False, got {calls}")
 
 
 # =============================================================================

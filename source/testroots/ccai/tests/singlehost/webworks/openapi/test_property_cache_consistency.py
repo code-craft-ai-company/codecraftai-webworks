@@ -391,8 +391,8 @@ def test_property_cache_consistency():
         1. The cached spec from CachedOpenAPIGenerator matches a freshly
            generated spec from a plain OpenAPI_Generator with the same
            registry state.
-        2. Repeated calls to generate() on the cached generator return
-           the same cached object.
+        2. Repeated calls to generate() on the cached generator are
+           served from the cache, each as its own copy (MYT-839).
         3. After refresh(), the regenerated spec is equivalent to a fresh
            generation from the same registry state.
     """
@@ -469,6 +469,7 @@ def test_property_cache_consistency():
         # Check 1: First generate() matches reference
         # -----------------------------------------------------------------
         cached_spec = cached_generator.generate()
+        cached_entry = cached_generator._spec_cache._cache
 
         if cached_spec != reference_spec:
             errmsg = (
@@ -482,14 +483,21 @@ def test_property_cache_consistency():
         total_checks += 1
 
         # -----------------------------------------------------------------
-        # Check 2: Second generate() returns same cached object
+        # Check 2: Second generate() is served from the cache, as a copy
         # -----------------------------------------------------------------
         cached_spec_2 = cached_generator.generate()
 
-        if cached_spec is not cached_spec_2:
+        if cached_generator._spec_cache._cache is not cached_entry:
             errmsg = (
-                f"[{case_desc}] Second generate() returned a different "
-                f"object instead of the cached one"
+                f"[{case_desc}] Second generate() rebuilt the specification "
+                f"instead of serving the cached one"
+            )
+            raise AssertionError(errmsg)
+
+        if cached_spec is cached_spec_2:
+            errmsg = (
+                f"[{case_desc}] Second generate() returned the same object "
+                f"as the first instead of a copy"
             )
             raise AssertionError(errmsg)
 
@@ -525,7 +533,7 @@ def test_property_cache_consistency():
         # -----------------------------------------------------------------
         # Check 5: Refreshed spec is a new object (not the old cached one)
         # -----------------------------------------------------------------
-        if refreshed_spec is cached_spec:
+        if cached_generator._spec_cache._cache is cached_entry:
             errmsg = (
                 f"[{case_desc}] Spec after refresh() is the same object "
                 f"as the original cached spec"

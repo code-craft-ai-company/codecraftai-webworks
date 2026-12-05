@@ -44,6 +44,7 @@ from ccai.webworks.authentication.bearer import (
     generate_token_id,
 )
 from ccai.webworks.authentication.core import Principal
+from ccai.webworks.authentication.oauth2 import PKCE_VERIFIER_MAX_LENGTH, PKCE_VERIFIER_MIN_LENGTH
 from ccai.webworks.authentication.blueprints.responses import (
     AuthError,
     AuthResponse
@@ -193,9 +194,14 @@ def _verify_pkce(code_verifier: str, code_challenge: str,
         :param code_challenge: The code challenge from the authorization request.
         :param code_challenge_method: The challenge method ("S256" or "plain").
 
-        :returns: True if the verifier matches the challenge, False otherwise.
+        :returns: True if the verifier matches the challenge, False otherwise,
+                  including for a verifier shorter than 43 or longer than 128
+                  characters (RFC 7636 section 4.1).
     """
     if not isinstance(code_verifier, str) or not isinstance(code_challenge, str):
+        return False
+
+    if len(code_verifier) < PKCE_VERIFIER_MIN_LENGTH or len(code_verifier) > PKCE_VERIFIER_MAX_LENGTH:
         return False
 
     if code_challenge_method is None or code_challenge_method == "plain":
