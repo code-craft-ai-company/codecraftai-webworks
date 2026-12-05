@@ -176,8 +176,10 @@ class Matcher:
             else:
                 segment_type = SegmentType.PARAM
             
-            # Compile regex for this segment
-            regex = re.compile(f"^({converter.regex})$")
+            # Compile regex for this segment. It is applied with fullmatch:
+            # '$' alone also matches before a trailing newline, so
+            # '/admin/12\n' would match an int segment.
+            regex = re.compile(f"(?:{converter.regex})")
             
             return Segment(
                 segment_type=segment_type,
@@ -189,7 +191,7 @@ class Matcher:
             # This is a static segment
             # Escape any regex special characters in the literal value
             escaped = re.escape(part)
-            regex = re.compile(f"^{escaped}$")
+            regex = re.compile(escaped)
             
             return Segment(
                 segment_type=SegmentType.STATIC,
@@ -304,13 +306,13 @@ class Matcher:
         """
         if segment.segment_type == SegmentType.STATIC:
             # Static segment - must match exactly
-            if segment.regex.match(part):
+            if segment.regex.fullmatch(part):
                 return {}
             return None
         
         elif segment.segment_type == SegmentType.PARAM:
             # Parameterized segment - must match regex and convert
-            if not segment.regex.match(part):
+            if not segment.regex.fullmatch(part):
                 return None
             
             try:

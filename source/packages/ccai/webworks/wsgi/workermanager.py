@@ -503,10 +503,37 @@ class WorkerManager:
         
         _logger.info("Replacing %d workers", len(old_pids))
         
-        for _ in range(self._config.workers):
-            self._spawn_worker()
+        started = 0
+        try:
+            for _ in range(self._config.workers):
+                self._spawn_worker()
+                started += 1
+        except Exception as spawn_err:
+            # The workers that did start replace as many old ones, the rest
+            # of the old workers keep serving: the server stays at its
+            # configured size instead of growing by the workers started.
+            _logger.error(
+                "Replacing the workers failed after %d of %d new workers started: %s; "
+                "%d old workers are stopped, the others keep serving",
+                started,
+                self._config.workers,
+                spawn_err,
+                started,
+            )
+            self._stop_old_workers(old_pids[:started])
+            raise
         
-        for pid in old_pids:
+        self._stop_old_workers(old_pids)
+        
+        return
+    
+    def _stop_old_workers(self, pids: List[int]) -> None:
+        """
+            Ask workers that have been replaced to stop gracefully.
+            
+            :param pids: The process IDs of the workers to stop.
+        """
+        for pid in pids:
             worker_info = self._workers.get(pid)
             if worker_info is None:
                 continue

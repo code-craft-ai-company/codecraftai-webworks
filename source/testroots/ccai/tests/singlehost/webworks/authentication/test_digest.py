@@ -1707,3 +1707,154 @@ def test_digest_authenticator_without_qop_accepts_nonce_only_once():
         raise AssertionError(errmsg)
     
     return
+
+
+# =============================================================================
+# Mythos regressions (MYT-261, MYT-533)
+# =============================================================================
+
+MYTHOS_REALM = "Restricted"
+MYTHOS_USERNAME = "alice"
+MYTHOS_PASSWORD = "wonderland"
+
+
+class _MythosDigestProvider:
+    """
+        Identity provider that knows one user.
+    """
+
+    async def get_ha1(self, username: str, realm: str, algorithm: str) -> Optional[str]:
+        if username != MYTHOS_USERNAME:
+            return None
+        rtnval = compute_ha1(username, realm, MYTHOS_PASSWORD, algorithm)
+        return rtnval
+
+    async def get_principal(self, username: str, realm: str) -> Optional[Principal]:
+        rtnval = None
+        if username == MYTHOS_USERNAME:
+            rtnval = Principal(identifier=MYTHOS_USERNAME)
+        return rtnval
+
+
+def _mythos_challenge_param(challenge: str, name: str) -> str:
+    match = re.search(r'{}="([^"]*)"'.format(name), challenge)
+    rtnval = match.group(1)
+    return rtnval
+
+
+def test_anonymous_challenges_do_not_grow_nonce_state():
+    """
+        MYT-261: challenges are stateless, so anonymous requests leave no
+        nonce state on the server.
+    """
+    authenticator = DigestAuthenticator(_MythosDigestProvider(), realm=MYTHOS_REALM)
+    count = 2000
+    for _ in range(count):
+        result = asyncio.run(authenticator.authenticate({"headers": {}, "method": "GET", "path": "/"}))
+        if result.status != AuthenticationStatus.CHALLENGE:
+            errmsg = f"Expected CHALLENGE, got {result.status}"
+            raise AssertionError(errmsg)
+
+    stored = len(authenticator.nonce_store._nonces)
+    if stored != 0:
+        errmsg = f"{count} anonymous challenges left {stored} nonces in server memory"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_nonce_store_refuses_forged_nonce():
+    """
+        MYT-261: a nonce in the store's format that the store did not sign
+        is not valid.
+    """
+    store = NonceStore()
+    nonce = store.create_nonce()
+    timestamp, random_part, _ = nonce.split(":")
+    forged = "{}:{}:{}".format(timestamp, random_part, "0" * 64)
+
+    is_valid, is_stale = store.validate_nonce(forged)
+    if is_valid or is_stale:
+        errmsg = f"Expected a forged nonce to be refused, got valid={is_valid} stale={is_stale}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_nonce_store_tracking_is_bounded_and_evicted_nonces_go_stale():
+    """
+        MYT-261: the used-nonce state is capped; a nonce whose state was
+        dropped is stale (never accepted again with a reset count).
+    """
+    store = NonceStore(max_tracked_nonces=3)
+    nonces = []
+    for _ in range(5):
+        nonce = store.create_nonce()
+        store.record_count(nonce, 1)
+        nonces.append(nonce)
+
+    if len(store._nonces) > 3:
+        errmsg = f"Expected at most 3 tracked nonces, got {len(store._nonces)}"
+        raise AssertionError(errmsg)
+
+    is_valid, is_stale = store.validate_nonce(nonces[0])
+    if is_valid or not is_stale:
+        errmsg = f"Expected an evicted nonce to be stale, got valid={is_valid} stale={is_stale}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_percent_encoded_path_authenticates():
+    """
+        MYT-533: the client signs the raw (percent-encoded) request target;
+        a correct digest for /files/a%20b authenticates.
+    """
+    from ccai.webworks.routing.request import Request
+
+    authenticator = DigestAuthenticator(_MythosDigestProvider(), realm=MYTHOS_REALM)
+    first = asyncio.run(authenticator.authenticate({"headers": {}, "method": "GET", "path": "/"}))
+    nonce = _mythos_challenge_param(first.challenge, "nonce")
+    opaque = _mythos_challenge_param(first.challenge, "opaque")
+
+    uri = "/files/a%20b"
+    cnonce = "0a4f113b"
+    nc = "00000001"
+    response = compute_digest_response(
+        username=MYTHOS_USERNAME, realm=MYTHOS_REALM, password=MYTHOS_PASSWORD, nonce=nonce, uri=uri,
+        method="GET", algorithm="MD5", cnonce=cnonce, nc=nc, qop="auth"
+    )
+    header = create_digest_auth_header(
+        username=MYTHOS_USERNAME, realm=MYTHOS_REALM, nonce=nonce, uri=uri, response=response,
+        algorithm="MD5", opaque=opaque, cnonce=cnonce, nc=nc, qop="auth"
+    )
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/files/a b",
+        "raw_path": b"/files/a%20b",
+        "query_string": b"",
+        "headers": [(b"authorization", header.encode("latin-1"))],
+    }
+    request = Request.from_asgi(scope)
+    result = asyncio.run(authenticator.authenticate(request))
+    if result.status != AuthenticationStatus.SUCCESS:
+        errmsg = f"Correct digest for {uri!r} refused: {result.status} {result.error_description}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_percent_encoded_uri_matches_decoded_path_without_raw_path():
+    """
+        MYT-533: when the server knows only the decoded path, the client's
+        percent-encoded uri is compared after decoding.
+    """
+    authenticator = DigestAuthenticator(_MythosDigestProvider(), realm=MYTHOS_REALM)
+
+    matches = authenticator._uri_matches_target("/files/a%20b?x=1", "/files/a b?x=1")
+    if not matches:
+        raise AssertionError("Expected /files/a%20b to match the decoded path /files/a b")
+
+    return

@@ -17,6 +17,7 @@
 import logging
 import socket
 import threading
+import uuid
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, TYPE_CHECKING
 
@@ -75,6 +76,10 @@ class MetricsCollector:
         self._config = config
         self._lock = threading.Lock()
 
+        # Identifies this collector, so the snapshots of a worker are told
+        # apart from those of a later worker that got the same process ID
+        self._instance_id: str = uuid.uuid4().hex
+
         # Request count per endpoint: (method, endpoint) -> count
         self._request_counts: Dict[str, int] = {}
 
@@ -100,6 +105,15 @@ class MetricsCollector:
         self._worker_statuses: Dict[int, str] = {}
 
         return
+
+    @property
+    def instance_id(self) -> str:
+        """
+            Get the identifier of this collector, unique to its process lifetime.
+
+            :returns: The identifier, a hex string.
+        """
+        return self._instance_id
 
     @property
     def metrics_path(self) -> str:
@@ -170,6 +184,26 @@ class MetricsCollector:
             key = f"{method} {OTHER_ENDPOINT}"
 
         return key
+
+    def _merge_key(self, key: str) -> str:
+        """
+            Build the key a merged endpoint count is added under.
+
+            Called with the lock held. Merging applies the same limit as
+            counting: once MAX_ENDPOINT_KEYS keys exist, a key that is not
+            there yet is added under OTHER_ENDPOINT of its method.
+
+            :param key: The key "<method> <endpoint>" in the merged state.
+
+            :returns: The key to add the count under.
+        """
+        rtnval = key
+
+        if key not in self._request_counts and len(self._request_counts) >= MAX_ENDPOINT_KEYS:
+            method = key.split(" ", 1)[0]
+            rtnval = f"{method} {OTHER_ENDPOINT}"
+
+        return rtnval
 
     def _add_to_histogram(self, key: str, latency_ms: float) -> None:
         """
@@ -575,20 +609,37 @@ class MetricsCollector:
         with self._lock:
             self._total_requests += int(state.get("total_requests", 0))
 
+            # The endpoint keys are capped as they are when counting, so the
+            # totals of many workers (the retired ones of a long running
+            # server) do not grow past MAX_ENDPOINT_KEYS either. The histogram
+            # of an endpoint goes where its count went.
+            key_map: Dict[str, str] = {}
+
             for key, count in state.get("request_counts", {}).items():
-                self._request_counts[key] = self._request_counts.get(key, 0) + int(count)
+                target = self._merge_key(key)
+                key_map[key] = target
+                self._request_counts[target] = self._request_counts.get(target, 0) + int(count)
 
             for key, count in state.get("latency_counts", {}).items():
-                self._latency_counts[key] = self._latency_counts.get(key, 0) + int(count)
+                target = key_map.get(key)
+                if target is None:
+                    target = self._merge_key(key)
+                self._latency_counts[target] = self._latency_counts.get(target, 0) + int(count)
 
             for key, total in state.get("latency_sums", {}).items():
-                self._latency_sums[key] = self._latency_sums.get(key, 0.0) + float(total)
+                target = key_map.get(key)
+                if target is None:
+                    target = self._merge_key(key)
+                self._latency_sums[target] = self._latency_sums.get(target, 0.0) + float(total)
 
             for key, buckets in state.get("latency_buckets", {}).items():
-                merged = self._latency_buckets.get(key)
+                target = key_map.get(key)
+                if target is None:
+                    target = self._merge_key(key)
+                merged = self._latency_buckets.get(target)
                 if merged is None:
                     merged = [0] * bucket_count
-                    self._latency_buckets[key] = merged
+                    self._latency_buckets[target] = merged
                 for index in range(min(bucket_count, len(buckets))):
                     merged[index] += int(buckets[index])
 

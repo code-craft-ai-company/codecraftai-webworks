@@ -1103,3 +1103,64 @@ def test_path_converter_accepts_names_containing_dots():
 
     assert converter.convert("docs/v1.2/read..me.txt") == "docs/v1.2/read..me.txt"
     return
+
+
+# =============================================================================
+# Path parameters that would replace the base directory (MYT-291)
+# =============================================================================
+
+def test_path_converter_refuses_drive_qualified_path():
+    """
+        Test that a path with a drive ('C:/Windows/win.ini') does not convert:
+        joined onto a directory on Windows it replaces the directory.
+    """
+    converter = PathConverter()
+    
+    for value in ("C:/Windows/win.ini", "C:win.ini", "c:"):
+        try:
+            converted = converter.convert(value)
+        except ValueError:
+            continue
+        errmsg = f"Expected {value!r} to be refused, got {converted!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_path_converter_refuses_absolute_path():
+    """
+        Test that an absolute path does not convert.
+    """
+    try:
+        converted = PathConverter().convert("/etc/passwd")
+    except ValueError:
+        return
+    
+    errmsg = f"Expected an absolute path to be refused, got {converted!r}"
+    raise AssertionError(errmsg)
+
+
+def test_path_converter_accepts_colon_after_the_first_segment():
+    """
+        Test that a ':' in a later segment is accepted.
+    """
+    converted = PathConverter().convert("docs/notes:2026.txt")
+    
+    if converted != "docs/notes:2026.txt":
+        errmsg = f"Expected the path unchanged, got {converted!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_int_converter_regex_refuses_non_ascii_digits():
+    """
+        Test that the int regex matches ASCII digits only.
+    """
+    pattern = re.compile(IntConverter().regex)
+    
+    if pattern.fullmatch("\u0661\u0662") is not None:
+        errmsg = "Expected Arabic-Indic digits not to match the int regex"
+        raise AssertionError(errmsg)
+    
+    return

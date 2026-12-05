@@ -8,7 +8,7 @@
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ccai.webworks.wsgi.serverconfig import ServerConfig
 
@@ -170,25 +170,28 @@ class ConnectionManager:
         if self._keepalive_timeout <= 0:
             return False
         
-        # Normalize header lookup (case-insensitive)
-        connection_header = None
+        # Normalize header lookup (case-insensitive). The value is a list of
+        # connection options ('close, TE'); a repeated header arrives joined
+        # with ', ', so the options are compared one by one.
+        connection_options: List[str] = []
         for header_name, header_value in headers.items():
             if header_name.lower() == "connection":
-                connection_header = header_value.lower().strip()
+                for option in header_value.split(","):
+                    connection_options.append(option.strip(" \t").lower())
                 break
-        
+
         # Determine keep-alive based on HTTP version
         http_version_upper = http_version.upper()
-        
+
         if http_version_upper == "HTTP/1.1":
             # HTTP/1.1 defaults to keep-alive
-            if connection_header == "close":
+            if "close" in connection_options:
                 rtnval = False
             else:
                 rtnval = True
         elif http_version_upper == "HTTP/1.0":
             # HTTP/1.0 defaults to close
-            if connection_header == "keep-alive":
+            if "close" not in connection_options and "keep-alive" in connection_options:
                 rtnval = True
             else:
                 rtnval = False

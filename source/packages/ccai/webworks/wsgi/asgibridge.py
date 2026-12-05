@@ -47,6 +47,7 @@ from urllib.parse import quote, urlsplit
 
 from ccai.errors.exceptions import SemanticError
 
+from ccai.webworks.routing.routerecorder import ROUTE_RECORDER_KEY, get_route_recorder
 from ccai.webworks.wsgi.constants import ENVIRON_REQUEST_TIMEOUT, HTTP_STATUS_PHRASES
 from ccai.webworks.wsgi.exceptions import IncompleteResponse
 
@@ -952,9 +953,26 @@ class ASGIBridge:
             The built-in WSGI server calls this in each worker process before
             the worker accepts connections.
 
+            A failed lifespan startup does not stop the worker: it serves,
+            answering every request with 503 (and the production server's
+            health endpoint with 503), so a load balancer takes it out of
+            rotation. That is logged here as the state the worker is in.
+
             :param worker: The worker that is starting.
         """
-        self.startup()
+        can_serve = self.startup()
+
+        if not can_serve:
+            worker_id = getattr(worker, "worker_id", None)
+            logger.error(
+                "Worker %s in process %d starts without its application: the ASGI lifespan "
+                "startup failed (%s). The worker answers every request with 503 Service "
+                "Unavailable until it is restarted.",
+                worker_id if worker_id is not None else "-",
+                os.getpid(),
+                self.failure_message,
+            )
+
         return
 
     def on_worker_exit(self, worker: Any) -> None:
@@ -1505,6 +1523,13 @@ class ASGIBridge:
             "state": dict(runtime.app_state),
             "extensions": {},
         }
+
+        # The route recorder a server layer put into the environ is passed
+        # on as the same dict, so what the dispatcher records reaches it
+        route_recorder = get_route_recorder(environ)
+        if route_recorder is not None:
+            rtnval[ROUTE_RECORDER_KEY] = route_recorder
+
         return rtnval
 
     @staticmethod

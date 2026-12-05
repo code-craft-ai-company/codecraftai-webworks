@@ -78,7 +78,7 @@ def _create_fresh_blueprint(clients=None, require_pkce=False):
     FreshBlueprint.client_store = None
     FreshBlueprint.authorization_code_store = None
     FreshBlueprint.token_store = None
-    FreshBlueprint.jwt_secret = "test-secret-key"
+    FreshBlueprint.jwt_secret = "test-secret-key-padded-to-the-hs256-minimum"
     FreshBlueprint.jwt_algorithm = "HS256"
     FreshBlueprint.access_token_expires = 3600
     FreshBlueprint.refresh_token_expires = 86400 * 7

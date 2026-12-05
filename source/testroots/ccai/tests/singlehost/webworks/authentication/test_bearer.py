@@ -50,7 +50,7 @@ def generate_random_secret() -> str:
     """
         Generate a random secret key.
     """
-    length = random.randint(16, 64)
+    length = random.randint(32, 64)
     chars = string.ascii_letters + string.digits + "!@#$%^&*"
     return ''.join(random.choices(chars, k=length))
 
@@ -279,7 +279,7 @@ def test_encode_decode_jwt_round_trip():
     """
         Test that encoding and decoding a JWT produces the same claims.
     """
-    secret = "test-secret-key"
+    secret = "test-secret-key-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user123",
         "name": "Test User",
@@ -321,7 +321,7 @@ def test_decode_jwt_expired():
         Test that decoding expired token fails.
     """
     claims = {"sub": "user123", "exp": int(time.time()) - 3600}  # Expired
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     token = encode_jwt(claims, secret, "HS256")
     
     try:
@@ -338,7 +338,7 @@ def test_decode_jwt_invalid_issuer():
         Test that decoding with wrong issuer fails.
     """
     claims = {"sub": "user123", "iss": "wrong-issuer", "exp": int(time.time()) + 3600}
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     token = encode_jwt(claims, secret, "HS256")
     
     try:
@@ -355,7 +355,7 @@ def test_decode_jwt_invalid_audience():
         Test that decoding with wrong audience fails.
     """
     claims = {"sub": "user123", "aud": "wrong-audience", "exp": int(time.time()) + 3600}
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     token = encode_jwt(claims, secret, "HS256")
     
     try:
@@ -385,7 +385,7 @@ def test_decode_jwt_algorithm_not_allowed():
         Test that decoding with disallowed algorithm fails.
     """
     claims = {"sub": "user123", "exp": int(time.time()) + 3600}
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     token = encode_jwt(claims, secret, "HS256")
     
     try:
@@ -409,7 +409,7 @@ def test_bearer_authenticator_scheme():
     # method (jwt_secret or token_store). For the scheme /
     # can_handle tests we pass a placeholder secret since the
     # tests don't exercise the validation path.
-    authenticator = BearerAuthenticator(jwt_secret="placeholder")
+    authenticator = BearerAuthenticator(jwt_secret="placeholder-padded-to-the-hs256-minimum")
     
     if authenticator.scheme != "Bearer":
         errmsg = f"Expected scheme 'Bearer', got '{authenticator.scheme}'"
@@ -426,7 +426,7 @@ def test_bearer_authenticator_can_handle_with_bearer_header():
     # method (jwt_secret or token_store). For the scheme /
     # can_handle tests we pass a placeholder secret since the
     # tests don't exercise the validation path.
-    authenticator = BearerAuthenticator(jwt_secret="placeholder")
+    authenticator = BearerAuthenticator(jwt_secret="placeholder-padded-to-the-hs256-minimum")
     request = MockRequest(headers={"Authorization": "Bearer token123"})
     
     if not authenticator.can_handle(request):
@@ -444,7 +444,7 @@ def test_bearer_authenticator_can_handle_case_insensitive():
     # method (jwt_secret or token_store). For the scheme /
     # can_handle tests we pass a placeholder secret since the
     # tests don't exercise the validation path.
-    authenticator = BearerAuthenticator(jwt_secret="placeholder")
+    authenticator = BearerAuthenticator(jwt_secret="placeholder-padded-to-the-hs256-minimum")
     request = MockRequest(headers={"Authorization": "bearer token123"})
     
     if not authenticator.can_handle(request):
@@ -462,7 +462,7 @@ def test_bearer_authenticator_can_handle_without_header():
     # method (jwt_secret or token_store). For the scheme /
     # can_handle tests we pass a placeholder secret since the
     # tests don't exercise the validation path.
-    authenticator = BearerAuthenticator(jwt_secret="placeholder")
+    authenticator = BearerAuthenticator(jwt_secret="placeholder-padded-to-the-hs256-minimum")
     request = MockRequest(headers={})
     
     if authenticator.can_handle(request):
@@ -480,7 +480,7 @@ def test_bearer_authenticator_can_handle_with_basic_header():
     # method (jwt_secret or token_store). For the scheme /
     # can_handle tests we pass a placeholder secret since the
     # tests don't exercise the validation path.
-    authenticator = BearerAuthenticator(jwt_secret="placeholder")
+    authenticator = BearerAuthenticator(jwt_secret="placeholder-padded-to-the-hs256-minimum")
     request = MockRequest(headers={"Authorization": "Basic dXNlcjpwYXNz"})
     
     if authenticator.can_handle(request):
@@ -494,7 +494,7 @@ def test_bearer_authenticator_authenticate_valid_jwt():
     """
         Test authentication with valid JWT token.
     """
-    secret = "test-secret-key"
+    secret = "test-secret-key-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user123",
         "name": "Test User",
@@ -530,7 +530,7 @@ def test_bearer_authenticator_authenticate_expired_jwt():
     """
         Test authentication with expired JWT token.
     """
-    secret = "test-secret-key"
+    secret = "test-secret-key-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user123",
         "exp": int(time.time()) - 3600  # Expired
@@ -564,7 +564,7 @@ def test_bearer_authenticator_authenticate_invalid_signature():
     claims = {"sub": "user123", "exp": int(time.time()) + 3600}
     token = encode_jwt(claims, "wrong-secret", "HS256")
     
-    authenticator = BearerAuthenticator(jwt_secret="correct-secret")
+    authenticator = BearerAuthenticator(jwt_secret="correct-secret-padded-to-the-hs256-minimum")
     request = MockRequest(headers={"Authorization": f"Bearer {token}"})
     
     result = run_async(authenticator.authenticate(request))
@@ -632,7 +632,7 @@ def test_bearer_authenticator_authenticate_no_header():
     """
         Test authentication without Authorization header returns SKIP.
     """
-    authenticator = BearerAuthenticator(jwt_secret="secret")
+    authenticator = BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum")
     request = MockRequest(headers={})
     
     result = run_async(authenticator.authenticate(request))
@@ -648,7 +648,7 @@ def test_bearer_authenticator_authenticate_basic_header_skips():
     """
         Test that Basic auth header results in SKIP status.
     """
-    authenticator = BearerAuthenticator(jwt_secret="secret")
+    authenticator = BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum")
     request = MockRequest(headers={"Authorization": "Basic dXNlcjpwYXNz"})
     
     result = run_async(authenticator.authenticate(request))
@@ -664,7 +664,7 @@ def test_bearer_authenticator_jwt_with_issuer_validation():
     """
         Test JWT validation with issuer claim.
     """
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user123",
         "iss": "my-app",
@@ -688,7 +688,7 @@ def test_bearer_authenticator_jwt_with_wrong_issuer():
     """
         Test JWT validation fails with wrong issuer.
     """
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user123",
         "iss": "wrong-app",
@@ -719,7 +719,7 @@ def test_bearer_authenticator_jwt_fallback_to_token_store():
     
     # Configure both JWT and token store
     authenticator = BearerAuthenticator(
-        jwt_secret="secret",
+        jwt_secret="secret-padded-to-the-hs256-minimum",
         token_store=token_store
     )
     request = MockRequest(headers={"Authorization": f"Bearer {opaque_token}"})
@@ -741,7 +741,7 @@ def test_bearer_authenticator_with_dict_request():
     """
         Test that BearerAuthenticator works with dict-style request.
     """
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     claims = {"sub": "user123", "exp": int(time.time()) + 3600}
     token = encode_jwt(claims, secret, "HS256")
     
@@ -761,7 +761,7 @@ def test_bearer_authenticator_jwt_with_roles():
     """
         Test that JWT roles are extracted into Principal.
     """
-    secret = "test-secret"
+    secret = "test-secret-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user123",
         "roles": ["admin", "user"],
@@ -857,8 +857,8 @@ def test_property_11_jwt_validation_rejects_invalid_tokens():
         
         **Validates: Requirements 4.4, 4.6, 4.7**
     """
-    correct_secret = "correct-secret-key"
-    wrong_secret = "wrong-secret-key"
+    correct_secret = "correct-secret-key-padded-to-the-hs256-minimum"
+    wrong_secret = "wrong-secret-key-padded-to-the-hs256-minimum"
     correct_issuer = "correct-issuer"
     wrong_issuer = "wrong-issuer"
     
@@ -929,7 +929,7 @@ def test_property_12_valid_jwt_produces_context_with_claims():
         
         **Validates: Requirements 4.5**
     """
-    secret = "test-secret-key"
+    secret = "test-secret-key-padded-to-the-hs256-minimum"
     
     # Run 100 iterations with random valid tokens
     for iteration in range(100):
@@ -1002,7 +1002,7 @@ def test_bearer_jwt_expiry_is_timezone_aware():
         datetime.fromtimestamp() would create a timezone-unaware value that
         causes TypeError when compared with timezone-aware datetimes.
     """
-    secret = "tz-regression-secret"
+    secret = "tz-regression-secret-padded-to-the-hs256-minimum"
     claims = {
         "sub": "user-tz-test",
         "name": "TZ Regression",
@@ -1072,7 +1072,7 @@ def test_bearer_authenticator_accepts_jwt_secret_only():
         Property: BearerAuthenticator(jwt_secret=...) is valid
         construction (JWT-only deployment).
     """
-    authenticator = BearerAuthenticator(jwt_secret="any-secret")
+    authenticator = BearerAuthenticator(jwt_secret="any-secret-padded-to-the-hs256-minimum")
     if authenticator is None:
         errmsg = "Constructor returned None"
         raise AssertionError(errmsg)
@@ -1107,7 +1107,7 @@ def test_bearer_authenticator_accepts_both_validation_methods():
 
     authenticator = BearerAuthenticator(
         token_store=_StubTokenStore(),
-        jwt_secret="any-secret",
+        jwt_secret="any-secret-padded-to-the-hs256-minimum",
     )
     if authenticator is None:
         errmsg = "Constructor returned None"
@@ -1158,7 +1158,7 @@ def test_bearer_authenticator_malformed_token_fails_instead_of_raising():
         Test that a malformed bearer token is answered with FAILURE
         (a 401) instead of an unhandled exception (a 500).
     """
-    authenticator = BearerAuthenticator(jwt_secret="secret")
+    authenticator = BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum")
     
     for token in ("gA.gA.gA", "MQ.MQ.MQ"):
         request = MockRequest(headers={"Authorization": f"Bearer {token}"})
@@ -1231,9 +1231,9 @@ def test_bearer_authenticator_rejects_refresh_token():
     """
     token = encode_jwt(
         {"sub": "user", "exp": int(time.time()) + 600, "token_type": "refresh"},
-        "secret"
+        "secret-padded-to-the-hs256-minimum"
     )
-    authenticator = BearerAuthenticator(jwt_secret="secret")
+    authenticator = BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum")
     
     request = MockRequest(headers={"Authorization": f"Bearer {token}"})
     result = run_async(authenticator.authenticate(request))
@@ -1251,9 +1251,9 @@ def test_bearer_authenticator_accepts_access_token_type():
     """
     token = encode_jwt(
         {"sub": "user", "exp": int(time.time()) + 600, "token_type": "access"},
-        "secret"
+        "secret-padded-to-the-hs256-minimum"
     )
-    authenticator = BearerAuthenticator(jwt_secret="secret")
+    authenticator = BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum")
     
     request = MockRequest(headers={"Authorization": f"Bearer {token}"})
     result = run_async(authenticator.authenticate(request))
@@ -1271,11 +1271,11 @@ def test_bearer_authenticator_rejects_revoked_token():
         signature and expiry are valid.
     """
     claims = {"sub": "user", "exp": int(time.time()) + 600, "jti": "token-1"}
-    token = encode_jwt(claims, "secret")
+    token = encode_jwt(claims, "secret-padded-to-the-hs256-minimum")
     
     revocation_list = InMemoryTokenRevocationList()
     authenticator = BearerAuthenticator(
-        jwt_secret="secret", revocation_list=revocation_list
+        jwt_secret="secret-padded-to-the-hs256-minimum", revocation_list=revocation_list
     )
     request = MockRequest(headers={"Authorization": f"Bearer {token}"})
     
@@ -1337,10 +1337,159 @@ def test_bearer_authenticator_get_challenge_names_realm():
         Test that the Bearer authenticator can supply a challenge for
         requests without credentials.
     """
-    authenticator = BearerAuthenticator(jwt_secret="secret", realm="API")
+    authenticator = BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum", realm="API")
     
     if authenticator.get_challenge() != 'Bearer realm="API"':
         errmsg = f"Unexpected challenge {authenticator.get_challenge()!r}"
         raise AssertionError(errmsg)
     
+    return
+
+
+# =============================================================================
+# Mythos regressions (MYT-142, MYT-258, MYT-259)
+# =============================================================================
+
+MYTHOS_SECRET = "s" * 48
+
+
+def test_scope_claim_satisfies_access_policy_scopes():
+    """
+        MYT-142: a token whose ``scope`` claim grants read:items (what the
+        bundled token endpoints issue) satisfies an AccessPolicy that
+        requires scope read:items.
+    """
+    from ccai.webworks.security.accesspolicy import AccessPolicy
+
+    token = encode_jwt({
+        "sub": "alice",
+        "exp": time.time() + 600,
+        "token_type": "access",
+        "jti": "myt142",
+        "scope": "read:items write:items",
+    }, MYTHOS_SECRET)
+    authenticator = BearerAuthenticator(
+        jwt_secret=MYTHOS_SECRET, revocation_list=InMemoryTokenRevocationList()
+    )
+    request = MockRequest(headers={"Authorization": f"Bearer {token}"})
+    result = run_async(authenticator.authenticate(request))
+    if result.status != AuthenticationStatus.SUCCESS:
+        errmsg = f"Expected SUCCESS for a valid token, got {result.status}"
+        raise AssertionError(errmsg)
+
+    policy = AccessPolicy(scopes=("read:items",))
+    allowed = policy.check_authentication_context(result.context)
+    if not allowed:
+        errmsg = "AccessPolicy(scopes=('read:items',)) denied a token granted 'read:items'; permissions={!r}".format(
+            result.context.principal.permissions
+        )
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_scp_claim_list_becomes_permissions():
+    """
+        MYT-142: an ``scp`` claim given as a list is merged into the
+        principal's permissions and never into its roles.
+    """
+    token = encode_jwt({
+        "sub": "alice",
+        "exp": time.time() + 600,
+        "scp": ["read:items", "write:items"],
+    }, MYTHOS_SECRET)
+    authenticator = BearerAuthenticator(
+        jwt_secret=MYTHOS_SECRET, revocation_list=InMemoryTokenRevocationList()
+    )
+    request = MockRequest(headers={"Authorization": f"Bearer {token}"})
+    result = run_async(authenticator.authenticate(request))
+
+    principal = result.context.principal
+    if principal.permissions != {"read:items", "write:items"} or len(principal.roles) != 0:
+        errmsg = f"Unexpected principal permissions={principal.permissions!r} roles={principal.roles!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_revoked_token_without_jti_cannot_be_respelled():
+    """
+        MYT-258: a revoked token without ``jti`` stays revoked when its
+        signature is spelled with base64 padding.
+    """
+    token = encode_jwt({"sub": "bob", "exp": time.time() + 600, "token_type": "access"}, MYTHOS_SECRET)
+    claims = decode_jwt(token, MYTHOS_SECRET, algorithms=["HS256"])
+    revocations = InMemoryTokenRevocationList()
+    revocations.revoke(get_token_revocation_id(token, claims))
+    authenticator = BearerAuthenticator(jwt_secret=MYTHOS_SECRET, revocation_list=revocations)
+
+    original = run_async(authenticator.authenticate(MockRequest(headers={"Authorization": f"Bearer {token}"})))
+    if original.status != AuthenticationStatus.FAILURE:
+        errmsg = f"Expected the revoked token to be refused, got {original.status}"
+        raise AssertionError(errmsg)
+
+    for suffix in ("=", "=="):
+        request = MockRequest(headers={"Authorization": f"Bearer {token}{suffix}"})
+        respelled = run_async(authenticator.authenticate(request))
+        if respelled.status == AuthenticationStatus.SUCCESS:
+            errmsg = f"Revoked token + {suffix!r} authenticated successfully"
+            raise AssertionError(errmsg)
+
+    return
+
+
+def test_decode_jwt_rejects_padded_segments():
+    """
+        MYT-258: JWS segments are unpadded base64url (RFC 7515); a padded
+        spelling of a valid token is refused.
+    """
+    token = encode_jwt({"sub": "bob", "exp": time.time() + 600}, MYTHOS_SECRET)
+
+    raised = False
+    try:
+        decode_jwt(token + "=", MYTHOS_SECRET, algorithms=["HS256"])
+    except (JWTDecodeError, JWTInvalidSignatureError):
+        raised = True
+
+    if not raised:
+        raise AssertionError("Expected a JWT error for a padded signature segment")
+
+    return
+
+
+def test_bearer_authenticator_rejects_empty_jwt_secret():
+    """
+        MYT-259: an empty JWT secret is a configuration error, since any
+        token signed with the empty key would authenticate.
+    """
+    from ccai.errors.exceptions import ConfigurationError
+
+    rejected = False
+    try:
+        BearerAuthenticator(jwt_secret="", revocation_list=InMemoryTokenRevocationList())
+    except ConfigurationError:
+        rejected = True
+
+    if not rejected:
+        raise AssertionError("BearerAuthenticator accepted an empty jwt_secret")
+
+    return
+
+
+def test_bearer_authenticator_rejects_short_jwt_secret():
+    """
+        MYT-259: secrets shorter than MIN_JWT_SECRET_BYTES (32) are a
+        configuration error.
+    """
+    from ccai.errors.exceptions import ConfigurationError
+
+    rejected = False
+    try:
+        BearerAuthenticator(jwt_secret="short", revocation_list=InMemoryTokenRevocationList())
+    except ConfigurationError:
+        rejected = True
+
+    if not rejected:
+        raise AssertionError("BearerAuthenticator accepted a 5-byte jwt_secret")
+
     return

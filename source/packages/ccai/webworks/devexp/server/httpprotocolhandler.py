@@ -1516,7 +1516,38 @@ class HTTPProtocolHandler(asyncio.Protocol):
             hand back a loop that is not the one driving this connection.
         """
         loop = asyncio.get_running_loop()
-        loop.create_task(self._handle_request())
+        task = loop.create_task(self._handle_request())
+        task.add_done_callback(self._report_request_task_error)
+        return
+
+    def _report_request_task_error(self, task: "asyncio.Task[None]") -> None:
+        """
+            Report an error that ended a request task.
+
+            :meth:`_handle_request` answers every ``Exception`` itself. What
+            can still end the task is a ``BaseException`` the application
+            raised on purpose -- the suite's ``SemanticError`` and
+            ``ConfigurationError`` among them -- which is neither caught
+            nor translated: it is handed, unchanged, to the event loop's
+            exception handler so it is reported with its traceback instead
+            of sitting in an unobserved task.
+
+            :param task: The finished request task.
+        """
+        if task.cancelled():
+            return
+
+        error = task.exception()
+        if error is None:
+            return
+
+        task.get_loop().call_exception_handler({
+            "message": "Request handling for {} {} ended with {}".format(
+                self._request_method, self._request_target, type(error).__name__
+            ),
+            "exception": error,
+            "task": task,
+        })
         return
 
     def _resolve_request_id(self) -> str:
@@ -1596,9 +1627,14 @@ class HTTPProtocolHandler(asyncio.Protocol):
         self._request_id = self._resolve_request_id()
         set_request_id(self._request_id)
 
+        # Set once the application returned or its Exception was answered
+        # below; when it stays False a BaseException is on its way out.
+        app_finished = False
         try:
             await self._app(scope, self._receive, self._send)
+            app_finished = True
         except ClientDisconnectedError:
+            app_finished = True
             logger.debug(
                 "Client %s:%d disconnected before the response was complete.",
                 self._client_host,
@@ -1607,6 +1643,7 @@ class HTTPProtocolHandler(asyncio.Protocol):
             self._close_transport()
             return
         except Exception as exc:
+            app_finished = True
             if not self._response_head_written:
                 error_status = 500
 
@@ -1641,6 +1678,12 @@ class HTTPProtocolHandler(asyncio.Protocol):
                 self._close_transport()
 
             return
+        finally:
+            if not app_finished and not self._response_complete:
+                # The error itself goes on unchanged (see
+                # _report_request_task_error); the client is not left
+                # waiting on a connection nobody will answer.
+                self._close_transport()
 
         if not self._response_complete:
             if not self._response_head_written and not self._connection_closed:

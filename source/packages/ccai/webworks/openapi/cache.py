@@ -17,7 +17,7 @@ __credits__ = []
 
 import time
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from ccai.webworks.openapi.generator import OpenAPIGenerator
 
@@ -98,9 +98,10 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
         invalidated.
 
         In development mode the generator automatically detects when the
-        endpoint registry has changed (by tracking the number of registered
-        endpoints) and invalidates the cache so the next call to
-        :meth:`generate` produces an up-to-date specification.
+        endpoint registry has changed (any endpoint added, removed or moved,
+        compared with the base generator's cache key) and invalidates the
+        cache so the next call to :meth:`generate` produces an up-to-date
+        specification.
 
         :param registry: The endpoint registry to generate from.
         :param info: The OpenAPI info configuration.
@@ -124,6 +125,7 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
             production_mode=production_mode,
         )
         self._last_endpoint_count: Optional[int] = None
+        self._last_cache_key: Optional[Tuple[Any, ...]] = None
         return
 
     def generate(self) -> Dict[str, Any]:
@@ -136,7 +138,7 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
 
             In development mode (``production_mode=False``) the endpoint
             registry is checked for changes before returning a cached value.
-            If the number of registered endpoints has changed the cache is
+            If the registered endpoints have changed the cache is
             automatically invalidated.
 
             :returns: The OpenAPI specification dictionary.
@@ -157,6 +159,7 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
         spec = super().generate()
         self._spec_cache.set(spec)
         self._last_endpoint_count = self._get_endpoint_count()
+        self._last_cache_key = self._build_cache_key()
         return spec
 
     def refresh(self) -> None:
@@ -169,6 +172,7 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
         super().refresh()
         self._spec_cache.invalidate()
         self._last_endpoint_count = None
+        self._last_cache_key = None
         return
 
     # -----------------------------------------------------------------
@@ -177,14 +181,17 @@ class CachedOpenAPIGenerator(OpenAPIGenerator):
 
     def _check_registry_changes(self) -> None:
         """
-            Compare the current endpoint count against the last known count
-            and invalidate the cache when they differ.
+            Compare the registered endpoints (and generator settings) with
+            the ones the cached specification was built from and invalidate
+            the cache when they differ. Uses the base generator's cache key,
+            so an endpoint replaced by another is seen as well as one added
+            or removed.
         """
-        if self._last_endpoint_count is None:
+        if self._last_cache_key is None:
             return
 
-        current_count = self._get_endpoint_count()
-        if current_count != self._last_endpoint_count:
+        current_key = self._build_cache_key()
+        if current_key != self._last_cache_key:
             self._spec_cache.invalidate()
         return
 

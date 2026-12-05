@@ -379,6 +379,51 @@ def _validate_middleware(middleware: Any) -> None:
     )
 
 
+def _guard_call_next(
+    next_fn: Callable[[Request], Response],
+    error_handler: Callable[[Request, Exception], Response]
+) -> Callable[[Request], Response]:
+    """
+        Wrap the ``call_next`` of a middleware so an exception raised below
+        the middleware is turned into a response.
+
+        :param next_fn: The rest of the chain.
+        :param error_handler: Builds the response for an exception.
+
+        :returns: The guarded callable.
+    """
+    def guarded_call_next(req: Request) -> Response:
+        try:
+            response = next_fn(req)
+        except Exception as exc:
+            response = error_handler(req, exc)
+        return response
+
+    return guarded_call_next
+
+
+def _guard_call_next_async(
+    next_fn: Callable[[Request], Awaitable[Response]],
+    error_handler: Callable[[Request, Exception], Response]
+) -> Callable[[Request], Awaitable[Response]]:
+    """
+        Async version of :func:`_guard_call_next`.
+
+        :param next_fn: The rest of the chain.
+        :param error_handler: Builds the response for an exception.
+
+        :returns: The guarded coroutine function.
+    """
+    async def guarded_call_next(req: Request) -> Response:
+        try:
+            response = await next_fn(req)
+        except Exception as exc:
+            response = error_handler(req, exc)
+        return response
+
+    return guarded_call_next
+
+
 class MiddlewarePipeline:
     """
         Ordered chain of middleware components that process requests
@@ -519,7 +564,8 @@ class MiddlewarePipeline:
     def execute(
         self,
         request: Request,
-        handler: Callable[[Request], Response]
+        handler: Callable[[Request], Response],
+        error_handler: Optional[Callable[[Request, Exception], Response]] = None
     ) -> Response:
         """
             Execute the pipeline with the given handler as final callable.
@@ -527,8 +573,20 @@ class MiddlewarePipeline:
             Middleware is executed in order, with each middleware wrapping
             the next. The handler is called as the final step.
             
+            Without an error handler an exception raised below a middleware
+            propagates through its ``call_next`` and the middleware's
+            response phase does not run. With one, the ``call_next`` each
+            middleware receives turns an exception raised below it into the
+            error handler's response, so the middleware sees, and can add its
+            headers to, the error response. An exception raised by the first
+            middleware itself still propagates to the caller.
+            
             :param request: The incoming Request.
             :param handler: The endpoint handler to wrap.
+            :param error_handler: Optional callable ``(request, exception)``
+                returning the response for an exception (``Exception``
+                subclasses only; ``ConfigurationError`` and ``SemanticError``
+                always propagate).
             
             :returns: Response from the pipeline.
         """
@@ -540,6 +598,8 @@ class MiddlewarePipeline:
         for entry in reversed(self._entries):
             # Capture the current callable in a closure
             next_callable = current_callable
+            if error_handler is not None:
+                next_callable = _guard_call_next(next_callable, error_handler)
             middleware = entry.middleware
             
             # Create a wrapper that calls this middleware with the next callable
@@ -560,12 +620,14 @@ class MiddlewarePipeline:
     async def execute_async(
         self,
         request: Request,
-        handler: Callable[[Request], Awaitable[Response]]
+        handler: Callable[[Request], Awaitable[Response]],
+        error_handler: Optional[Callable[[Request, Exception], Response]] = None
     ) -> Response:
         """
             Execute the pipeline asynchronously.
             
             Similar to execute() but supports async middleware and handlers.
+            ``error_handler`` works as it does for :meth:`execute`.
 
             Each middleware runs in the form it provides:
 
@@ -578,6 +640,9 @@ class MiddlewarePipeline:
             
             :param request: The incoming Request.
             :param handler: The async endpoint handler to wrap.
+            :param error_handler: Optional callable ``(request, exception)``
+                returning the response for an exception raised below a
+                middleware.
             
             :returns: Response from the pipeline.
         """
@@ -587,6 +652,8 @@ class MiddlewarePipeline:
         # Iterate in reverse order to build the chain
         for entry in reversed(self._entries):
             next_callable = current_callable
+            if error_handler is not None:
+                next_callable = _guard_call_next_async(next_callable, error_handler)
             middleware = entry.middleware
             
             # Create an async wrapper

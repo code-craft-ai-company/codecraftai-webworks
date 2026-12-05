@@ -1175,3 +1175,74 @@ def test_revoke_key_dispatched_over_http_revokes_key():
         raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# API-key callers (MYT-687)
+# =============================================================================
+
+class _APIKeyCallerRequest(MockJsonRequest):
+    """
+        A request authenticated with an API key.
+    """
+
+    def __init__(self, data, expires_at=None):
+        super().__init__(data)
+        self.auth = AuthenticationContext(
+            principal=TEST_OWNER, scheme="APIKey", expires_at=expires_at
+        )
+
+
+def test_api_key_caller_cannot_create_a_key():
+    """
+        MYT-687: a caller authenticated by an API key cannot mint a new key.
+    """
+    blueprint = _create_fresh_blueprint()
+
+    response = blueprint.create_key(_APIKeyCallerRequest({"name": "x", "scopes": ["read"]}))
+
+    if response["status"] != 403:
+        errmsg = "Expected 403 for an API-key caller, got {}".format(response["status"])
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_api_key_caller_cannot_list_keys():
+    """
+        MYT-687: listing keys is refused to an API-key caller too.
+    """
+    blueprint = _create_fresh_blueprint()
+
+    response = blueprint.list_keys(_APIKeyCallerRequest({}))
+
+    if response["status"] != 403:
+        errmsg = "Expected 403 for an API-key caller, got {}".format(response["status"])
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_allowed_api_key_caller_cannot_outlive_its_key():
+    """
+        MYT-687: with allow_api_key_callers on, the new key expires no later
+        than the key that created it.
+    """
+    blueprint = _create_fresh_blueprint()
+    blueprint.allow_api_key_callers = True
+
+    presenting_expiry = datetime.now(tz=timezone.utc) + timedelta(hours=1)
+    response = blueprint.create_key(
+        _APIKeyCallerRequest({"name": "x", "scopes": ["read"]}, expires_at=presenting_expiry)
+    )
+
+    if response["status"] != 201:
+        errmsg = "Expected 201 when API-key callers are allowed, got {}".format(response["status"])
+        raise AssertionError(errmsg)
+
+    expires_at = response["body"].get("expires_at")
+    if expires_at is None or datetime.fromisoformat(expires_at) > presenting_expiry:
+        errmsg = "New key expires at {!r}, after the presenting key ({})".format(expires_at, presenting_expiry)
+        raise AssertionError(errmsg)
+
+    return

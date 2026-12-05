@@ -24,6 +24,7 @@ __credits__ = []
 import logging
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional
 
+from ccai.webworks.authentication.errors import get_client_key
 from ccai.webworks.security.accesspolicy import AccessPolicy
 from ccai.webworks.security.authenticationmanager import AuthenticationManager
 from ccai.webworks.security.authorizationengine import AuthorizationEngine
@@ -199,18 +200,32 @@ class SecurityMiddleware:
 
         # Extract request metadata for logging
         request_path = self._get_request_value(request, "path", "unknown")
-        ip_address = self._get_request_header(request, "x-forwarded-for")
+        # The audit records the transport peer; X-Forwarded-For is set by
+        # the client (or any proxy) and is kept apart, unverified.
+        ip_address = get_client_key(request)
+        forwarded_for = self._get_request_header(request, "x-forwarded-for")
         user_agent = self._get_request_header(request, "user-agent")
 
         # Log the authentication attempt
-        self._audit_logger.log_authentication(
-            context=security_context,
-            provider=provider_name,
-            success=is_authenticated,
-            endpoint=request_path,
-            ip_address=ip_address,
-            user_agent=user_agent,
-        )
+        if forwarded_for is None:
+            self._audit_logger.log_authentication(
+                context=security_context,
+                provider=provider_name,
+                success=is_authenticated,
+                endpoint=request_path,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+        else:
+            self._audit_logger.log_authentication(
+                context=security_context,
+                provider=provider_name,
+                success=is_authenticated,
+                endpoint=request_path,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                forwarded_for=forwarded_for,
+            )
 
         # Step 2: Get the effective policy for the endpoint
         constraints = self._get_request_constraints(request)

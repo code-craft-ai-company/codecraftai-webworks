@@ -1365,3 +1365,93 @@ def test_jwt_provider_returns_none_for_non_numeric_exp():
 
     assert result is None, "Expected a token with a non-numeric exp to be rejected"
     return
+
+
+# =============================================================================
+# Serialised session times and API-key roles (MYT-690)
+# =============================================================================
+
+class _CookieRequest:
+
+    def __init__(self, cookies):
+        self.cookies = cookies
+        return
+
+
+class _HeaderRequest:
+
+    def __init__(self, headers):
+        self.headers = headers
+        return
+
+
+def test_session_with_expired_iso_string_is_not_authenticated():
+    """
+        MYT-690: an expires_at stored as an ISO string is honoured.
+    """
+    store = {"sid": {"user_id": "u1", "expires_at": "2026-01-01T00:00:00+00:00"}}
+    provider = SessionAuthProvider(session_store=store)
+    context = provider.authenticate(_CookieRequest({"session_id": "sid"}))
+
+    if context is not None and context.is_authenticated:
+        raise AssertionError("An expired session (ISO expires_at) authenticated")
+
+    return
+
+
+def test_session_with_expired_epoch_number_is_not_authenticated():
+    """
+        MYT-690: an expires_at stored as epoch seconds is honoured.
+    """
+    store = {"sid": {"user_id": "u1", "expires_at": 1767225600}}
+    provider = SessionAuthProvider(session_store=store)
+    context = provider.authenticate(_CookieRequest({"session_id": "sid"}))
+
+    if context is not None and context.is_authenticated:
+        raise AssertionError("An expired session (epoch expires_at) authenticated")
+
+    return
+
+
+def test_session_with_future_iso_expiry_keeps_it():
+    """
+        MYT-690: a valid future ISO expiry is kept on the context.
+    """
+    store = {"sid": {"user_id": "u1", "expires_at": "2999-01-01T00:00:00Z"}}
+    provider = SessionAuthProvider(session_store=store)
+    context = provider.authenticate(_CookieRequest({"session_id": "sid"}))
+
+    if context is None or context.expires_at is None or context.expires_at.year != 2999:
+        errmsg = "Expected the session's 2999 expiry on the context, got {!r}".format(context)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_session_with_unparseable_expiry_is_rejected():
+    """
+        MYT-690: an expires_at that is not a time rejects the session.
+    """
+    store = {"sid": {"user_id": "u1", "expires_at": "next tuesday"}}
+    provider = SessionAuthProvider(session_store=store)
+    context = provider.authenticate(_CookieRequest({"session_id": "sid"}))
+
+    if context is not None:
+        raise AssertionError("A session with an unreadable expiry authenticated")
+
+    return
+
+
+def test_api_key_string_roles_not_split_into_characters():
+    """
+        MYT-690: roles='admin' does not become ('a', 'd', 'm', 'i', 'n').
+    """
+    store = {"k1": {"user_id": "u1", "roles": "admin"}}
+    provider = APIKeyAuthProvider(key_store=store)
+    context = provider.authenticate(_HeaderRequest({"X-API-Key": "k1", "x-api-key": "k1"}))
+
+    roles = None if context is None else tuple(context.roles)
+    if roles == ("a", "d", "m", "i", "n"):
+        raise AssertionError("String roles were split into characters")
+
+    return

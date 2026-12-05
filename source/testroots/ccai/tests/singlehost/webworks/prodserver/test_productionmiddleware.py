@@ -83,6 +83,10 @@ class RecordingApp:
         return [self.body]
 
 
+# The health and metrics endpoints answer loopback clients by default
+LOOPBACK_CLIENT = "127.0.0.1"
+
+
 class Harness:
     """
         A ProductionMiddleware with its components, in a temporary directory.
@@ -129,7 +133,7 @@ class Harness:
         shutil.rmtree(self.directory, ignore_errors=True)
         return
 
-    def request(self, method: str = "GET", path: str = "/", headers: Optional[Dict[str, str]] = None, extra_environ: Optional[Dict[str, Any]] = None) -> Tuple[str, List[Tuple[str, str]], bytes]:
+    def request(self, method: str = "GET", path: str = "/", headers: Optional[Dict[str, str]] = None, extra_environ: Optional[Dict[str, Any]] = None, remote_addr: str = "10.0.0.9") -> Tuple[str, List[Tuple[str, str]], bytes]:
         environ: Dict[str, Any] = {
             "REQUEST_METHOD": method,
             "PATH_INFO": path,
@@ -138,7 +142,7 @@ class Harness:
             "SERVER_NAME": "127.0.0.1",
             "SERVER_PORT": "8000",
             "SERVER_PROTOCOL": "HTTP/1.1",
-            "REMOTE_ADDR": "10.0.0.9",
+            "REMOTE_ADDR": remote_addr,
             "wsgi.url_scheme": "http",
             "wsgi.input": io.BytesIO(b""),
         }
@@ -306,8 +310,8 @@ def test_health_endpoint_bypasses_the_application():
     harness = Harness().start()
 
     try:
-        status, headers, body = harness.request(path="/health")
-        post_status, _, _ = harness.request(method="POST", path="/health")
+        status, headers, body = harness.request(path="/health", remote_addr=LOOPBACK_CLIENT)
+        post_status, _, _ = harness.request(method="POST", path="/health", remote_addr=LOOPBACK_CLIENT)
     finally:
         harness.close()
 
@@ -337,11 +341,11 @@ def test_health_endpoint_reports_503_when_draining_or_not_serving():
 
     try:
         harness.app.can_serve = False
-        app_down_status, _, _ = harness.request(path="/health")
+        app_down_status, _, _ = harness.request(path="/health", remote_addr=LOOPBACK_CLIENT)
 
         harness.app.can_serve = True
         harness.worker.shutdown_requested = True
-        draining_status, _, body = harness.request(path="/health")
+        draining_status, _, body = harness.request(path="/health", remote_addr=LOOPBACK_CLIENT)
     finally:
         harness.close()
 
@@ -365,7 +369,7 @@ def test_metrics_endpoint_reports_the_counted_requests():
     try:
         for _ in range(3):
             harness.request(path="/things")
-        status, headers, body = harness.request(path="/metrics")
+        status, headers, body = harness.request(path="/metrics", remote_addr=LOOPBACK_CLIENT)
     finally:
         harness.close()
 
@@ -611,3 +615,140 @@ def test_worker_lifecycle_is_passed_on_to_the_application():
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()
+
+
+# =============================================================================
+# Operational endpoints and metric labels (MYT-019)
+# =============================================================================
+
+def test_operational_endpoints_are_passed_to_the_application_for_other_clients():
+    """
+        /metrics and /health answer loopback clients only by default; for any
+        other client the request goes to the application, so the scrape does
+        not show the paths other clients requested.
+    """
+    harness = Harness().start()
+
+    try:
+        harness.request(path="/account/reset/7f3c9a-SECRET-TOKEN", remote_addr="10.0.0.5")
+        metrics_status, _, metrics_body = harness.request(path="/metrics", remote_addr="203.0.113.9")
+        health_status, _, health_body = harness.request(path="/health", remote_addr="203.0.113.9")
+        loopback_status, _, loopback_body = harness.request(path="/metrics", remote_addr="::1")
+    finally:
+        harness.close()
+
+    if metrics_body != b"app body" or health_body != b"app body":
+        errmsg = f"Expected the application to answer a public client, got {metrics_status} {metrics_body[:60]!r} and {health_status}"
+        raise AssertionError(errmsg)
+
+    if loopback_status != "200 OK" or b"webworks_requests_total" not in loopback_body:
+        errmsg = f"Expected the metrics for a loopback client, got {loopback_status} {loopback_body[:80]!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_operational_endpoints_answer_an_allowed_network():
+    """
+        operational_clients takes a list of client networks.
+    """
+    harness = Harness(operational_clients=["10.20.0.0/16"]).start()
+
+    try:
+        allowed_status, _, _ = harness.request(path="/health", remote_addr="10.20.3.4")
+        other_status, _, other_body = harness.request(path="/health", remote_addr="10.21.3.4")
+    finally:
+        harness.close()
+
+    if allowed_status != "200 OK" or other_body != b"app body":
+        errmsg = f"Expected the allowed network answered and the other passed on, got {allowed_status} and {other_status} {other_body!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_operational_endpoints_answer_every_client_when_public():
+    """
+        operational_clients "public" is the explicit opt-out.
+    """
+    harness = Harness(operational_clients="public").start()
+
+    try:
+        status, _, body = harness.request(path="/health", remote_addr="203.0.113.9")
+    finally:
+        harness.close()
+
+    if status != "200 OK" or json.loads(body)["status"] != "healthy":
+        errmsg = f"Expected the health answer for a public client, got {status} {body!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_operational_endpoints_can_be_turned_off():
+    """
+        A path of None turns the endpoint off, the request reaches the application.
+    """
+    harness = Harness(metrics_path=None, health_check_path=None).start()
+
+    try:
+        metrics_status, _, metrics_body = harness.request(path="/metrics", remote_addr=LOOPBACK_CLIENT)
+        health_status, _, health_body = harness.request(path="/health", remote_addr=LOOPBACK_CLIENT)
+    finally:
+        harness.close()
+
+    if metrics_body != b"app body" or health_body != b"app body":
+        errmsg = f"Expected the application to answer, got {metrics_status} {metrics_body[:60]!r} and {health_status} {health_body[:60]!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+class RoutingApp(RecordingApp):
+    """
+        An application that records a route in the route recorder, as the
+        dispatcher of a WebApplication does.
+    """
+
+    def __call__(self, environ: Dict[str, Any], start_response: Callable) -> Iterable[bytes]:
+        from ccai.webworks.routing.routerecorder import record_routing
+
+        if environ["PATH_INFO"].startswith("/account/reset/"):
+            record_routing(environ, "/account/reset/{token}")
+        else:
+            record_routing(environ)
+
+        rtnval = super().__call__(environ, start_response)
+        return rtnval
+
+
+def test_metrics_are_labelled_with_the_route_template():
+    """
+        The metrics of a routed request are labelled with the route template,
+        a routed request that matched no route with '__unmatched__'.
+    """
+    harness = Harness(app=RoutingApp()).start()
+
+    try:
+        harness.request(path="/account/reset/7f3c9a-SECRET-TOKEN")
+        harness.request(path="/no/such/7f3c9a-OTHER-TOKEN")
+        _, _, body = harness.request(path="/metrics", remote_addr=LOOPBACK_CLIENT)
+    finally:
+        harness.close()
+
+    text = body.decode("utf-8")
+
+    if "SECRET" in text or "OTHER-TOKEN" in text:
+        errmsg = f"Expected no raw request path in the metrics, got:\n{text}"
+        raise AssertionError(errmsg)
+
+    expected_lines = [
+        'webworks_requests_per_endpoint_total{method="GET",endpoint="/account/reset/{token}"} 1',
+        'webworks_requests_per_endpoint_total{method="GET",endpoint="__unmatched__"} 1',
+    ]
+    for line in expected_lines:
+        if line not in text:
+            errmsg = f"Expected the metrics line {line!r}, got:\n{text}"
+            raise AssertionError(errmsg)
+
+    return

@@ -921,6 +921,39 @@ def test_no_jwt_secret_returns_server_error():
     return
 
 
+def test_short_jwt_secret_is_configuration_error():
+    """
+        MYT-259: a token endpoint configured with a JWT secret shorter
+        than 32 bytes refuses to sign with it (ConfigurationError), since
+        such a secret can be brute-forced from one captured token.
+    """
+    from ccai.errors.exceptions import ConfigurationError
+
+    principal = Principal(identifier="user-short", display_name="Short Secret User")
+    provider = MockIdentityProvider("ssuser", "sspass", principal)
+
+    blueprint = _create_fresh_blueprint()
+    blueprint.identity_provider = provider
+    blueprint.jwt_secret = "short"
+
+    request = MockJsonRequest({
+        "grant_type": "password",
+        "username": "ssuser",
+        "password": "sspass",
+    })
+
+    rejected = False
+    try:
+        blueprint.token(request)
+    except ConfigurationError:
+        rejected = True
+
+    if not rejected:
+        raise AssertionError("BearerAuthBlueprint signed a token with a 5-byte jwt_secret")
+
+    return
+
+
 # =============================================================================
 # Client Credentials Grant Fails Closed
 # =============================================================================

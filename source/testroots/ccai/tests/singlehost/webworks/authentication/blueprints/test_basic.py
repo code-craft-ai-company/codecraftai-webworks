@@ -21,7 +21,7 @@ from ccai.webworks.authentication.core import AuthenticationStatus, Principal
 # Test Helpers
 # =============================================================================
 
-JWT_SECRET = "test-secret-key-for-basic-tests"
+JWT_SECRET = "test-secret-key-for-basic-tests-padded-to-the-hs256-minimum"
 
 
 class MockJsonRequest:

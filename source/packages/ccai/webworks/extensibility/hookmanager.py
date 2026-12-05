@@ -37,6 +37,11 @@ class HookManager:
         quarantined: they stay registered, are skipped by execute() and run
         again once the extension is resumed.
 
+        A quarantined extension is not skipped where its callback decides
+        whether a request goes on (an execution with ``stop_on_error``, such
+        as ``before_request``): there it fails closed, as if the callback
+        had raised, so a guard that broke can not let requests through.
+
         Callbacks are called synchronously, so a coroutine function can not
         be registered: it would return a coroutine that nothing awaits.
 
@@ -50,6 +55,7 @@ class HookManager:
         self._hooks: Dict[str, List[HookRegistration]] = {}
         self._error_callback: Optional[Callable] = error_callback
         self._suspended_extensions: Set[str] = set()
+        self._quarantined_extensions: Set[str] = set()
         return
 
 
@@ -236,14 +242,55 @@ class HookManager:
         return
 
 
+    def quarantine_extension(self, extension_name: str) -> None:
+        """
+            Suspend the hook callbacks of an extension that keeps failing.
+
+            Like :meth:`suspend_extension`, except that an execution with
+            ``stop_on_error`` (a hook whose callbacks decide whether a
+            request goes on) raises :class:`HookExecutionError` for the
+            quarantined callback instead of skipping it: it fails closed.
+
+            :param extension_name: The name of the extension.
+        """
+        self._suspended_extensions.add(extension_name)
+        self._quarantined_extensions.add(extension_name)
+        return
+
+
+    def clear_quarantine(self, extension_name: str) -> None:
+        """
+            Stop failing closed for an extension; its callbacks stay
+            suspended until :meth:`resume_extension` is called.
+
+            :param extension_name: The name of the extension.
+        """
+        self._quarantined_extensions.discard(extension_name)
+        return
+
+
     def resume_extension(self, extension_name: str) -> None:
         """
-            Run the hook callbacks of a suspended extension again.
+            Run the hook callbacks of a suspended (or quarantined)
+            extension again.
 
             :param extension_name: The name of the extension.
         """
         self._suspended_extensions.discard(extension_name)
+        self._quarantined_extensions.discard(extension_name)
         return
+
+
+    def is_quarantined(self, extension_name: str) -> bool:
+        """
+            Check whether an extension is quarantined.
+
+            :param extension_name: The name of the extension.
+
+            :returns: True if the extension's callbacks fail closed.
+        """
+        rtnval = extension_name in self._quarantined_extensions
+        return rtnval
 
 
     def is_suspended(self, extension_name: str) -> bool:
@@ -386,7 +433,9 @@ class HookManager:
             before/after constraints). Exceptions raised by individual
             callbacks are caught and logged so that one failing callback
             does not prevent other callbacks from executing. The callbacks
-            of a suspended extension are skipped.
+            of a suspended extension are skipped, except that with
+            ``stop_on_error`` a quarantined extension's callback raises
+            :class:`HookExecutionError` (fails closed).
 
             ``ConfigurationError`` and ``SemanticError`` derive from
             ``BaseException`` and are never caught: they end the run.
@@ -410,7 +459,7 @@ class HookManager:
             :returns: A list of return values from each executed callback.
 
             :raises HookExecutionError: If ``stop_on_error`` is True and a
-                callback raised.
+                callback raised or belongs to a quarantined extension.
         """
         ordered_registrations = self._resolve_execution_order(hook_name)
 
@@ -421,6 +470,14 @@ class HookManager:
 
         for reg in ordered_registrations:
             if reg.extension_name is not None and reg.extension_name in self._suspended_extensions:
+                if stop_on_error is True and reg.extension_name in self._quarantined_extensions:
+                    # Fail closed: the caller can not carry on past this
+                    # callback, and it is not running.
+                    logger.error(
+                        "Hook '%s' callback from quarantined extension '%s' refused the request",
+                        hook_name, reg.extension_name
+                    )
+                    raise HookExecutionError(hook_name=hook_name, extension_name=reg.extension_name)
                 continue
 
             try:
@@ -479,7 +536,7 @@ class HookManager:
             :returns: The value as the last callback left it.
 
             :raises HookExecutionError: If ``stop_on_error`` is True and a
-                callback raised.
+                callback raised or belongs to a quarantined extension.
         """
         ordered_registrations = self._resolve_execution_order(hook_name)
 
@@ -490,6 +547,14 @@ class HookManager:
 
         for reg in ordered_registrations:
             if reg.extension_name is not None and reg.extension_name in self._suspended_extensions:
+                if stop_on_error is True and reg.extension_name in self._quarantined_extensions:
+                    # Fail closed: the caller can not carry on past this
+                    # callback, and it is not running.
+                    logger.error(
+                        "Hook '%s' callback from quarantined extension '%s' refused the request",
+                        hook_name, reg.extension_name
+                    )
+                    raise HookExecutionError(hook_name=hook_name, extension_name=reg.extension_name)
                 continue
 
             try:

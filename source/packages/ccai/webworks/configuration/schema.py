@@ -429,6 +429,18 @@ def coerce_value(value: Any, target_type: Type) -> Any:
         if target_type is str:
             return value
     
+    # Bool to other types. Checked before the numeric coercions: bool is
+    # a subclass of int, so they would otherwise take it ("True").
+    if isinstance(value, bool):
+        if target_type is int:
+            return int(value)
+        
+        if target_type is float:
+            return float(value)
+        
+        if target_type is str:
+            return str(value).lower()
+    
     # Numeric coercions
     if isinstance(value, (int, float)):
         if target_type is int:
@@ -442,14 +454,6 @@ def coerce_value(value: Any, target_type: Type) -> Any:
         
         if target_type is bool:
             return bool(value)
-    
-    # Bool to other types
-    if isinstance(value, bool):
-        if target_type is int:
-            return int(value)
-        
-        if target_type is str:
-            return str(value).lower()
     
     # List coercions
     if isinstance(value, list):

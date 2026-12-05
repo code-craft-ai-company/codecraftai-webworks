@@ -979,3 +979,51 @@ def test_config_watcher_does_not_reload_a_frozen_registry():
             raise AssertionError(errmsg)
     
     return
+
+
+def test_change_callback_may_use_the_watcher():
+    """
+        MYT-534: the polling path calls the on_change callback outside the
+        watcher's lock, so a callback that reads watcher.watched_paths does
+        not deadlock the watcher thread. The poll runs on a daemon thread
+        so a hang cannot block the run.
+    """
+    import os
+    import shutil
+    import tempfile
+    import threading
+
+    tmp = Path(tempfile.mkdtemp(prefix="myt534-"))
+    try:
+        config_file = tmp / "app.yaml"
+        config_file.write_text("a: 1\n")
+
+        seen = []
+        holder = {}
+
+        def on_change(path):
+            seen.append(sorted(str(p) for p in holder["watcher"].watched_paths))
+            return
+
+        watcher = ConfigWatcher(registry=None, poll_interval=0.1, on_change=on_change)
+        holder["watcher"] = watcher
+        watcher.watch(config_file)
+
+        # Modify the file after watch() recorded its modification time.
+        stat = config_file.stat()
+        os.utime(config_file, (stat.st_atime + 5, stat.st_mtime + 5))
+
+        poll = threading.Thread(target=watcher._check_for_changes, daemon=True)
+        poll.start()
+        poll.join(timeout=5.0)
+
+        if poll.is_alive():
+            raise AssertionError("The change callback blocked on the watcher's own lock (deadlock)")
+
+        if len(seen) != 1:
+            errmsg = "Expected the change to be seen once, got {!r}".format(seen)
+            raise AssertionError(errmsg)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return

@@ -17,6 +17,8 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
+import html
+
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from ccai.webworks.endpoints.descriptor import EndpointDescriptor
@@ -192,7 +194,9 @@ class ReDocBlueprint(RestBlueprint):
 
             :returns: A string containing the complete HTML page.
         """
-        title = self.generator.info.title
+        # Every value is HTML-escaped, so a title or URL with quotes or
+        # markup cannot break out of its element or attribute.
+        title = html.escape(str(self.generator.info.title))
 
         extra_config_parts = []
         for key, value in self.redoc_config.items():
@@ -202,18 +206,18 @@ class ReDocBlueprint(RestBlueprint):
                 attr_value = value
             else:
                 attr_value = str(value)
-            extra_config_parts.append(f'{key}="{attr_value}"')
+            extra_config_parts.append('{}="{}"'.format(html.escape(str(key)), html.escape(attr_value)))
 
         extra_config = " ".join(extra_config_parts)
 
-        html = REDOC_HTML_TEMPLATE.format(
+        page = REDOC_HTML_TEMPLATE.format(
             title=title,
-            spec_url=self.spec_url,
-            static_path=self.static_path,
+            spec_url=html.escape(str(self.spec_url)),
+            static_path=html.escape(str(self.static_path)),
             extra_config=extra_config,
         )
 
-        return html
+        return page
 
     def get_descriptors(self) -> List[EndpointDescriptor]:
         """

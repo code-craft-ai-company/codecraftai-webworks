@@ -264,7 +264,8 @@ class ExtensionHost:
             :raises ConfigurationError: If a configured extension is outside
                 the allowed packages, cannot be loaded, has no name, has the
                 name of a setting, or has the name of an extension already
-                registered.
+                registered; or a configured directory holds an invalid
+                manifest or no manifest at all.
         """
         if self._started is True:
             errmsg = "The configured extensions must be loaded before the extensions are started."
@@ -304,7 +305,22 @@ class ExtensionHost:
             loaded_names.append(extension.name)
 
         for search_path in settings.paths:
-            manifests = loader.discover_from_paths([search_path])
+            # A directory the configuration names is loaded strictly: a
+            # broken manifest there is a configuration error, as is a
+            # directory without any manifest.
+            try:
+                manifests = loader.discover_from_paths([search_path], strict=True)
+            except ExtensionManifestError as err:
+                errmsg = "A manifest in '{}' (extensions.paths) is invalid: {}".format(search_path, err)
+                raise ConfigurationError(errmsg) from err
+
+            if len(manifests) == 0:
+                errmsg = (
+                    "The directory '{}' listed in 'extensions.paths' holds no extension manifest "
+                    "(extension.yaml, extension.yml or extension.json), in itself or in a "
+                    "directory directly inside it."
+                ).format(search_path)
+                raise ConfigurationError(errmsg)
 
             for manifest in manifests:
                 try:

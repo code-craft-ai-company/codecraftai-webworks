@@ -17,13 +17,19 @@
     - the health endpoint (``health_check_path``, 200 or 503 with a JSON
       status) and the metrics endpoint (``metrics_path``, Prometheus text
       with the totals of all workers) are answered before the application's
-      routing,
+      routing, for the clients ``operational_clients`` names (loopback
+      clients by default); for any other client, or when the path is None,
+      the request goes to the application,
     - HTTP to HTTPS redirect for requests whose scheme is http, when
       ``ssl_redirect`` is on,
     - the request time limit: ``timeout`` is put in the environ under
       ``webworks.request_timeout``, which the ASGI bridge of a WebApplication
       enforces with 504,
-    - metrics, the structured access log and tracing spans for every request,
+    - metrics, the structured access log and tracing spans for every request;
+      the metrics of a WebApplication's requests are labelled with the route
+      template the dispatcher matched (``__unmatched__`` when none did), never
+      with the path a client sent, through the route recorder the middleware
+      puts in the environ (``ccai.webworks.routing.routerecorder``),
     - the memory limit: a worker whose resident memory passed ``limit_memory``
       stops gracefully after the request and is replaced.
 
@@ -34,6 +40,7 @@
 """
 
 import contextvars
+import ipaddress
 import json
 import logging
 import os
@@ -54,6 +61,11 @@ from ccai.webworks.prodserver.serverconfig import ServerState
 from ccai.webworks.prodserver.sslmanager import SSLManager
 from ccai.webworks.prodserver.structuredlogger import StructuredLogger
 from ccai.webworks.prodserver.workerstate import WorkerState
+from ccai.webworks.routing.routerecorder import (
+    ROUTE_RECORDER_KEY,
+    create_route_recorder,
+    resolve_route_label,
+)
 from ccai.webworks.wsgi.constants import (
     ENVIRON_REQUEST_ID,
     ENVIRON_REQUEST_TIMEOUT,
@@ -141,6 +153,7 @@ class _RequestRecord:
         self.path: str = environ.get("PATH_INFO", "-") or "/"
         self.target: str = environ.get("REQUEST_URI", self.path)
         self.client: str = environ.get("REMOTE_ADDR", "-")
+        self.route_recorder: Any = environ.get(ROUTE_RECORDER_KEY)
         self.request_id = request_id
         self.started = started
         self.status: Optional[str] = None
@@ -269,6 +282,9 @@ class ProductionMiddleware:
         self._trace_header_lower = config.trace_header.lower()
         self._trace_environ_key = "HTTP_" + config.trace_header.upper().replace("-", "_")
 
+        # None: the health and metrics endpoints answer every client
+        self._operational_networks = config.operational_networks()
+
         self._worker: Any = None
         self._checks_registered = False
         return
@@ -388,6 +404,11 @@ class ProductionMiddleware:
             :returns: The response body.
         """
         request_id = self._assign_request_id(environ)
+
+        # The dispatcher of a WebApplication writes the route it matched
+        # into this, the metrics are labelled with it
+        environ[ROUTE_RECORDER_KEY] = create_route_recorder()
+
         record = _RequestRecord(environ, request_id, time.monotonic())
         record.context_token = current_request_id.set(request_id)
 
@@ -503,7 +524,7 @@ class ProductionMiddleware:
         method = environ.get("REQUEST_METHOD", "GET").upper()
         path = environ.get("PATH_INFO", "")
 
-        if method in ("GET", "HEAD"):
+        if method in ("GET", "HEAD") and self._is_operational_client(environ):
             if self._health_checker.is_health_check_path(path):
                 result = self._health_checker.handle_health_request()
                 body = json.dumps(result["body"]).encode("utf-8")
@@ -522,6 +543,41 @@ class ProductionMiddleware:
             return rtnval
 
         return None
+
+    def _is_operational_client(self, environ: Dict[str, Any]) -> bool:
+        """
+            Decide whether a client is answered by the health and metrics endpoints.
+
+            The metrics show the traffic of every client and the health answer
+            the state of the workers, so by default only loopback clients see
+            them (operational_clients).
+
+            :param environ: The WSGI environ.
+
+            :returns: True when the client's address is in one of the
+                operational networks, or every client is allowed.
+        """
+        networks = self._operational_networks
+        if networks is None:
+            return True
+
+        rtnval = False
+
+        try:
+            address = ipaddress.ip_address(str(environ.get("REMOTE_ADDR", "")))
+        except ValueError:
+            # No IP address (a Unix socket, a missing REMOTE_ADDR)
+            return rtnval
+
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+
+        for network in networks:
+            if address.version == network.version and address in network:
+                rtnval = True
+                break
+
+        return rtnval
 
     @staticmethod
     def _effective_scheme(environ: Dict[str, Any]) -> str:
@@ -622,7 +678,10 @@ class ProductionMiddleware:
         latency_ms = (time.monotonic() - record.started) * 1000.0
         status_code = record.status_code
 
-        self._metrics_collector.record_request(record.path, record.method, status_code, latency_ms)
+        # Labelled by the route, not by the path a client sent: a path can
+        # carry a token, and every distinct path would be a label of its own
+        endpoint_label = resolve_route_label(record.route_recorder, record.path)
+        self._metrics_collector.record_request(endpoint_label, record.method, status_code, latency_ms)
         self._metrics_collector.decrement_connections()
 
         worker_id = None

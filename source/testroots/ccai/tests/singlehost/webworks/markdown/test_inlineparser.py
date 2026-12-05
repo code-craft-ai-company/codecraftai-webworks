@@ -274,3 +274,47 @@ def test_nesting_up_to_the_limit_keeps_its_markup():
 
     testbase.assert_equal(document.html.count("<em>"), pair_count)
     return
+
+
+def test_a_bare_url_followed_by_many_entity_references_is_trimmed_in_linear_time():
+    """
+        **Feature: markdown bare URLs**
+        **Property: a bare URL followed by 20,000 '&a;' entity references (60 KB) renders in a few seconds at most.**
+    """
+    text = "http://a" + "&a;" * 20000
+
+    started = time.perf_counter()
+    MarkdownRenderer().render(text)
+    elapsed = time.perf_counter() - started
+
+    testbase.assert_lessthan(elapsed, PARSE_TIME_LIMIT_SECONDS / 2, api="MarkdownRenderer.render of a bare URL with 20,000 entity suffixes (seconds)")
+    return
+
+
+def test_a_bare_url_followed_by_many_closing_parentheses_is_trimmed_in_linear_time():
+    """
+        **Feature: markdown bare URLs**
+        **Property: a bare URL followed by 50,000 unbalanced ')' renders in a few seconds at most, and the parentheses are not part of the link.**
+    """
+    text = "http://a" + ")" * 50000
+
+    started = time.perf_counter()
+    html = MarkdownRenderer().render(text).html
+    elapsed = time.perf_counter() - started
+
+    testbase.assert_lessthan(elapsed, PARSE_TIME_LIMIT_SECONDS / 3, api="MarkdownRenderer.render of a bare URL with 50,000 closing parentheses (seconds)")
+    testbase.assert_equal('href="http://a"' in html, True)
+    return
+
+
+def test_bare_url_trimming_keeps_balanced_parentheses_and_drops_trailing_entity_and_punctuation():
+    """
+        **Feature: markdown bare URLs**
+        **Property: the trimming of a bare URL keeps a balanced ')' and drops a trailing entity reference and trailing punctuation.**
+    """
+    html_balanced = MarkdownRenderer().render("see http://a.example/wiki/X_(y)).").html
+    html_entity = MarkdownRenderer().render("see http://a.example/q&hl; x").html
+
+    testbase.assert_equal('href="http://a.example/wiki/X_(y)"' in html_balanced, True)
+    testbase.assert_equal('href="http://a.example/q"' in html_entity, True)
+    return

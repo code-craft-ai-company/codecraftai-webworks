@@ -37,10 +37,12 @@ from ccai.webworks.endpoints.ratelimit import RateLimit
 from ccai.webworks.endpoints.descriptor import EndpointDescriptor, record_rest_processing
 from ccai.webworks.endpoints.doc import Doc
 from ccai.webworks.endpoints.registry import EndpointRegistry
+from ccai.webworks.routing.dispatcher import SECURITY_BLUEPRINT_EXTRA
 from ccai.webworks.authentication.system import AuthenticationSystem
 from ccai.webworks.authentication.bearer import (
     JWTError,
     TokenRevocationList,
+    check_jwt_secret_strength,
     decode_jwt,
     get_default_revocation_list,
     get_token_revocation_id
@@ -48,6 +50,8 @@ from ccai.webworks.authentication.bearer import (
 from ccai.webworks.authentication.core import AuthenticationContext, Principal
 from ccai.webworks.authentication.errors import (
     LoginThrottle,
+    RateLimitConfig,
+    RateLimiter,
     get_client_key,
     sanitize_credentials,
     sanitize_dict
@@ -430,10 +434,21 @@ class SecurityBlueprint(RestBlueprint):
     # out of the REST request/response processing (see the class docstring).
     rest_processing: bool = False
 
-    # Optional rate limiting and account lockout applied to every
+    # Rate limiting (and optionally account lockout) applied to every
     # credential check the blueprint performs (logins, password and
-    # client-credential grants). None leaves attempts unthrottled.
+    # client-credential grants). Every subclass that does not set it in
+    # its class body gets its own default throttle (see
+    # :meth:`create_default_login_throttle`): failed attempts are limited
+    # per client address, with no per-account lock. Setting it to None or
+    # False in the class body (or later) leaves attempts unthrottled.
     login_throttle: Optional[LoginThrottle] = None
+
+    # The default per-client limit: DEFAULT_LOGIN_MAX_FAILURES failed
+    # credential checks within DEFAULT_LOGIN_WINDOW_SECONDS refuse the
+    # client (429) for DEFAULT_LOGIN_LOCKOUT_SECONDS.
+    DEFAULT_LOGIN_MAX_FAILURES: int = 10
+    DEFAULT_LOGIN_WINDOW_SECONDS: int = 300
+    DEFAULT_LOGIN_LOCKOUT_SECONDS: int = 300
 
     # Public origin of the site (scheme, host and optional port, e.g.
     # ``"https://app.example.com"``). URLs handed to other parties
@@ -485,6 +500,8 @@ class SecurityBlueprint(RestBlueprint):
     CORS_ALLOW_HEADERS_HEADER: str = "Access-Control-Allow-Headers"
     CORS_ALLOW_CREDENTIALS_HEADER: str = "Access-Control-Allow-Credentials"
     CORS_WILDCARD_ORIGIN: str = "*"
+    CORS_VARY_HEADER: str = "Vary"
+    CORS_VARY_ORIGIN: str = "Origin"
 
     # Endpoint enablement / metadata
     ENABLE_ALL_TOKEN: str = "all"
@@ -521,7 +538,31 @@ class SecurityBlueprint(RestBlueprint):
                 inherited = getattr(cls, store_name, None)
                 setattr(cls, store_name, dict(inherited or {}))
 
+        # Secure default: a blueprint that does not choose its throttle
+        # gets its own per-client one.
+        if "login_throttle" not in cls.__dict__:
+            cls.login_throttle = cls.create_default_login_throttle()
+
         return
+
+    @classmethod
+    def create_default_login_throttle(cls) -> LoginThrottle:
+        """
+            Create the login throttle a blueprint gets when it does not set
+            :attr:`login_throttle`: failed credential checks are limited per
+            client address (the transport peer, never a forwarded header);
+            accounts are not locked, so one client cannot lock another
+            user out. The limiter's memory is bounded.
+
+            :returns: A new :class:`LoginThrottle`.
+        """
+        config = RateLimitConfig(
+            max_attempts=cls.DEFAULT_LOGIN_MAX_FAILURES,
+            window_seconds=cls.DEFAULT_LOGIN_WINDOW_SECONDS,
+            lockout_seconds=cls.DEFAULT_LOGIN_LOCKOUT_SECONDS
+        )
+        rtnval = LoginThrottle(rate_limiter=RateLimiter(config))
+        return rtnval
 
     @classmethod
     def create_memory_store(cls, ttl_seconds: Optional[float] = None) -> "ExpiringMemoryStore":
@@ -657,6 +698,8 @@ class SecurityBlueprint(RestBlueprint):
         """
         if secret is None:
             return False
+
+        check_jwt_secret_strength(secret, "{}.jwt_secret".format(cls.__name__))
 
         try:
             claims = decode_jwt(
@@ -856,7 +899,7 @@ class SecurityBlueprint(RestBlueprint):
                       response dictionary with a ``Retry-After`` header.
         """
         throttle = cls.login_throttle
-        if throttle is None:
+        if throttle is None or throttle is False:
             return None
 
         client_key = get_client_key(request)
@@ -898,7 +941,7 @@ class SecurityBlueprint(RestBlueprint):
             :param success: Whether the credentials were valid.
         """
         throttle = cls.login_throttle
-        if throttle is None:
+        if throttle is None or throttle is False:
             return
 
         client_key = get_client_key(request)
@@ -1236,7 +1279,10 @@ class SecurityBlueprint(RestBlueprint):
             When ``cors_origins`` is configured on the blueprint, this
             method checks whether the provided *origin* is in the allowed
             list and returns the appropriate CORS headers. A wildcard
-            entry ``"*"`` in ``cors_origins`` allows any origin.
+            entry ``"*"`` in ``cors_origins`` allows any origin, without
+            credentials (no ``Access-Control-Allow-Credentials``); a listed
+            origin is reflected with credentials allowed and ``Vary:
+            Origin``.
 
             :param origin: The ``Origin`` header value from the incoming
                            request. When None or not in the allowed list,
@@ -1265,8 +1311,21 @@ class SecurityBlueprint(RestBlueprint):
             cls.CORS_ALLOW_ORIGIN_HEADER: allowed_origin,
             cls.CORS_ALLOW_METHODS_HEADER: cls.CORS_DEFAULT_METHODS,
             cls.CORS_ALLOW_HEADERS_HEADER: cls.CORS_DEFAULT_HEADERS,
-            cls.CORS_ALLOW_CREDENTIALS_HEADER: cls.CORS_ALLOW_CREDENTIALS,
         }
+
+        if allowed_origin == cls.CORS_WILDCARD_ORIGIN:
+            # Any origin may read the response, so it must not carry
+            # credentials: browsers refuse '*' together with
+            # Allow-Credentials, and reflecting every origin with
+            # credentials would hand them to any site (Fetch standard,
+            # CORS protocol). List the origins to allow credentials.
+            pass
+        else:
+            headers[cls.CORS_ALLOW_CREDENTIALS_HEADER] = cls.CORS_ALLOW_CREDENTIALS
+            # The answer depends on the request's Origin, so caches must
+            # key on it.
+            headers[cls.CORS_VARY_HEADER] = cls.CORS_VARY_ORIGIN
+
         return headers
 
     @classmethod
@@ -1731,7 +1790,19 @@ class SecurityBlueprint(RestBlueprint):
             if not isinstance(response_headers, dict):
                 response_headers = {}
                 response["headers"] = response_headers
-            response_headers.update(headers)
+            for name, value in headers.items():
+                if name.lower() == cls.CORS_VARY_HEADER.lower():
+                    # Vary lists every request header the response depends
+                    # on: add to it rather than replace it.
+                    for existing_name in list(response_headers.keys()):
+                        if existing_name.lower() == name.lower():
+                            existing_value = str(response_headers.pop(existing_name))
+                            existing_items = [item.strip().lower() for item in existing_value.split(",")]
+                            if value.lower() not in existing_items:
+                                value = "{}, {}".format(existing_value, value)
+                            else:
+                                value = existing_value
+                response_headers[name] = value
             return
 
         header_setter = getattr(response, "set_header", None)
@@ -1800,6 +1871,11 @@ class SecurityBlueprint(RestBlueprint):
         # value is preserved.
         descriptor_extras: Dict[str, Any] = dict(meta.get("extras", {}))
         descriptor_extras.setdefault("endpoint_type", cls.DEFAULT_ENDPOINT_TYPE)
+
+        # The dispatcher turns a handler's {status, body, content_type}
+        # dict into the HTTP response only on routes marked as security
+        # blueprint routes; mark them whatever endpoint_type says.
+        descriptor_extras[SECURITY_BLUEPRINT_EXTRA] = True
 
         # Carry the request / response schemas where the OpenAPI
         # generator reads them (``extras["rest"]``), so the documented

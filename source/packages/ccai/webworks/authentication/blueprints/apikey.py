@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ccai.webworks.authentication.apikey import hash_api_key
-from ccai.webworks.authentication.core import Principal
+from ccai.webworks.authentication.core import AuthenticationContext, Principal
 
 from ccai.webworks.authentication.blueprints.responses import AuthError
 from ccai.webworks.authentication.blueprints.schemas import (
@@ -406,6 +406,17 @@ class APIKeyBlueprint(SecurityBlueprint):
     key_store: Optional[APIKeyStore] = None
     default_expiration: Optional[int] = None
 
+    # A caller that authenticated with an API key may not create, read,
+    # list or revoke keys: a leaked key must not be able to mint a
+    # longer-lived one. Set True to allow it; a key created that way never
+    # outlives the key that created it.
+    allow_api_key_callers: bool = False
+
+    # The AuthenticationContext.scheme of API-key authentication (the
+    # scheme APIKeyAuthenticator reports); compared case-insensitively.
+    API_KEY_AUTH_SCHEME: str = "APIKey"
+    API_KEY_CALLER_ERROR_CODE: str = "access_denied"
+
     # --- Class constants ---
     # Override these on a subclass to rebrand wire-format strings or change
     # entropy bit-widths without rewriting handler bodies.
@@ -580,6 +591,100 @@ class APIKeyBlueprint(SecurityBlueprint):
         return key_id
 
     @classmethod
+    def _get_authentication_context(cls, request: Any) -> Optional[AuthenticationContext]:
+        """
+            Get the AuthenticationContext of a request (``request.auth`` or
+            ``scope["auth"]``), the one :meth:`get_authenticated_principal`
+            reads.
+
+            :param request: The incoming HTTP request object.
+
+            :returns: The context, or None.
+        """
+        context = getattr(request, "auth", None)
+
+        if context is None:
+            scope = request if isinstance(request, dict) else getattr(request, "scope", None)
+            if isinstance(scope, dict):
+                context = scope.get("auth")
+
+        if not isinstance(context, AuthenticationContext):
+            return None
+
+        return context
+
+    @classmethod
+    def _is_api_key_caller(cls, request: Any) -> bool:
+        """
+            Tell whether the caller authenticated with an API key.
+
+            :param request: The incoming HTTP request object.
+
+            :returns: True for an API-key authentication context.
+        """
+        context = cls._get_authentication_context(request)
+        if context is None:
+            return False
+
+        rtnval = str(context.scheme).lower() == cls.API_KEY_AUTH_SCHEME.lower()
+        return rtnval
+
+    @classmethod
+    def _refuse_api_key_caller(cls, request: Any) -> Optional[dict]:
+        """
+            Build the 403 answer for an API-key caller when
+            :attr:`allow_api_key_callers` is off.
+
+            :param request: The incoming HTTP request object.
+
+            :returns: The 403 response, or None when the caller may go on.
+        """
+        if cls.allow_api_key_callers is True:
+            return None
+
+        if not cls._is_api_key_caller(request):
+            return None
+
+        error = AuthError(
+            error=cls.API_KEY_CALLER_ERROR_CODE,
+            error_description="API keys cannot be managed with an API key"
+        )
+        response = cls.format_error(error, status_code=403)
+        return response
+
+    @classmethod
+    def _presenting_key_expiry(cls, request: Any) -> Optional[datetime]:
+        """
+            Get the expiry of the API key the caller authenticated with,
+            when it has one.
+
+            :param request: The incoming HTTP request object.
+
+            :returns: An aware datetime, or None when the caller did not use
+                      an API key or the key does not expire.
+        """
+        if not cls._is_api_key_caller(request):
+            return None
+
+        context = cls._get_authentication_context(request)
+        expiry = context.expires_at
+        if expiry is None:
+            expiry = context.attributes.get("expires_at")
+
+        rtnval = None
+        if isinstance(expiry, datetime):
+            rtnval = expiry
+            if rtnval.tzinfo is None:
+                rtnval = rtnval.replace(tzinfo=timezone.utc)
+        elif isinstance(expiry, str) and expiry != "":
+            rtnval = _parse_timestamp(expiry)
+            if rtnval is None:
+                # An unreadable expiry is treated as already reached
+                rtnval = datetime.now(tz=timezone.utc)
+
+        return rtnval
+
+    @classmethod
     def _compute_expires_at(cls, expires_in: Optional[int]) -> Optional[str]:
         """
             Compute the expiration timestamp for a key.
@@ -655,6 +760,10 @@ class APIKeyBlueprint(SecurityBlueprint):
         if principal is None:
             response = cls.authentication_required_response()
             return response
+
+        refusal = cls._refuse_api_key_caller(request)
+        if refusal is not None:
+            return refusal
 
         body = cls.read_request_data(request)
         if body is None:
@@ -744,6 +853,12 @@ class APIKeyBlueprint(SecurityBlueprint):
         created_at = now.isoformat()
         expires_at = cls._compute_expires_at(expires_in)
 
+        # A key created by a key never outlives it
+        presenting_expiry = cls._presenting_key_expiry(request)
+        if presenting_expiry is not None:
+            if expires_at is None or _parse_timestamp(expires_at) > presenting_expiry:
+                expires_at = presenting_expiry.isoformat()
+
         # Only the digest of the key is persisted. The raw value exists
         # in this response alone and cannot be recovered afterwards.
         _run_async(
@@ -816,6 +931,10 @@ class APIKeyBlueprint(SecurityBlueprint):
             response = cls.authentication_required_response()
             return response
 
+        refusal = cls._refuse_api_key_caller(request)
+        if refusal is not None:
+            return refusal
+
         keys = _run_async(cls.get_key_store().list_keys())
 
         # Only the caller's own keys are listed, and never key material
@@ -876,6 +995,10 @@ class APIKeyBlueprint(SecurityBlueprint):
             response = cls.authentication_required_response()
             return response
 
+        refusal = cls._refuse_api_key_caller(request)
+        if refusal is not None:
+            return refusal
+
         key_record = cls._get_owned_key(
             principal, cls._resolve_key_id(request, key_id)
         )
@@ -935,6 +1058,10 @@ class APIKeyBlueprint(SecurityBlueprint):
             response = cls.authentication_required_response()
             return response
 
+        refusal = cls._refuse_api_key_caller(request)
+        if refusal is not None:
+            return refusal
+
         key_record = cls._get_owned_key(
             principal, cls._resolve_key_id(request, key_id)
         )
@@ -957,6 +1084,26 @@ class APIKeyBlueprint(SecurityBlueprint):
             "content_type": cls.JSON_CONTENT_TYPE
         }
         return response
+
+
+def _parse_timestamp(value: str) -> Optional[datetime]:
+    """
+        Parse an ISO 8601 timestamp into an aware datetime (naive values
+        are UTC).
+
+        :param value: The timestamp text.
+
+        :returns: The datetime, or None when the text is not a timestamp.
+    """
+    try:
+        rtnval = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+    if rtnval.tzinfo is None:
+        rtnval = rtnval.replace(tzinfo=timezone.utc)
+
+    return rtnval
 
 
 def _accepts_owner(store_key: Any) -> bool:

@@ -551,3 +551,161 @@ def test_property_32_error_isolation():
             raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# Quarantine of request-gating hooks (MYT-018)
+# =============================================================================
+
+def _make_host() -> Any:
+    """
+        Create an ExtensionHost over a real application context.
+    """
+    from ccai.webworks.endpoints.registry import EndpointRegistry
+    from ccai.webworks.extensibility.applicationcontext import ApplicationContext
+    from ccai.webworks.extensibility.extensionhost import ExtensionHost
+    from ccai.webworks.routing.middlewareregistry import MiddlewareRegistry
+
+    app_context = ApplicationContext(
+        logger_name="errorisolationtests",
+        endpoint_registry=EndpointRegistry(),
+        middleware_registry=MiddlewareRegistry()
+    )
+    rtnval = ExtensionHost(app_context=app_context)
+    return rtnval
+
+
+class _GuardExtension(Extension):
+    """
+        An extension whose before_request hook denies a request without a
+        token and raises on a malformed one.
+    """
+
+    name = "guard"
+
+    def initialize(self, context: Any) -> None:
+        super().initialize(context)
+        context.register_hook("before_request", self._guard)
+        return
+
+    def _guard(self, request: dict) -> Any:
+        token = request["headers"].get("x-token")
+        if token is None:
+            return "403 FORBIDDEN"
+        int(token)
+        return None
+
+
+def test_quarantined_before_request_guard_fails_closed():
+    """
+        MYT-018: after enough hook errors the guard extension is
+        quarantined; its before_request hook must then refuse requests
+        rather than be skipped (which would let an unauthenticated request
+        through).
+    """
+    from ccai.webworks.extensibility.exceptions import HookExecutionError
+
+    host = _make_host()
+    host.add_extension(_GuardExtension())
+    host.start()
+    hooks = host.request_hooks
+
+    first = hooks.fire_before_request({"headers": {}})
+    if first != "403 FORBIDDEN":
+        errmsg = "Expected the guard to deny a request without a token, got {!r}".format(first)
+        raise AssertionError(errmsg)
+
+    for _ in range(5):
+        try:
+            hooks.fire_before_request({"headers": {"x-token": "not-a-number"}})
+        except HookExecutionError:
+            pass
+
+    state = host.extension_registry.get_state("guard")
+    if state is not ExtensionState.QUARANTINED:
+        errmsg = "Expected the guard to be QUARANTINED after 5 errors, got {}".format(state)
+        raise AssertionError(errmsg)
+
+    refused = False
+    try:
+        hooks.fire_before_request({"headers": {"x-token": "42"}})
+    except HookExecutionError:
+        refused = True
+
+    if not refused:
+        raise AssertionError("A quarantined before_request guard let a request through")
+
+    return
+
+
+def test_disabled_extension_hooks_are_skipped_not_failed_closed():
+    """
+        MYT-018: deliberately disabling a quarantined extension stops it
+        failing closed; its hooks are skipped like any disabled extension's.
+    """
+    from ccai.webworks.extensibility.exceptions import HookExecutionError
+
+    host = _make_host()
+    host.add_extension(_GuardExtension())
+    host.start()
+    hooks = host.request_hooks
+
+    for _ in range(5):
+        try:
+            hooks.fire_before_request({"headers": {"x-token": "not-a-number"}})
+        except HookExecutionError:
+            pass
+
+    host.extension_registry.disable("guard")
+
+    result = hooks.fire_before_request({"headers": {}})
+    if result is not None:
+        errmsg = "Expected a disabled extension's hook to be skipped, got {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_errors_outside_window_do_not_quarantine():
+    """
+        MYT-018: errors are counted in a sliding window, so errors spread
+        over a longer time than the window never quarantine an extension.
+    """
+    import time
+
+    registry = ExtensionRegistry(app_context=_FakeAppContext(), error_threshold=3, error_window_seconds=0.05)
+    registry.register(_GoodExtension())
+    registry.initialize_all()
+
+    for _ in range(6):
+        registry.record_error("good-ext")
+        time.sleep(0.03)
+
+    state = registry.get_state("good-ext")
+    if state is ExtensionState.QUARANTINED:
+        raise AssertionError("Errors 30 ms apart quarantined with a 50 ms window of 3 errors")
+
+    if registry.get_error_count("good-ext") != 6:
+        errmsg = "Expected the lifetime error count 6, got {}".format(registry.get_error_count("good-ext"))
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_configured_error_threshold_quarantines():
+    """
+        MYT-018: the quarantine threshold is configurable.
+    """
+    registry = ExtensionRegistry(app_context=_FakeAppContext(), error_threshold=2)
+    registry.register(_GoodExtension())
+    registry.initialize_all()
+
+    registry.record_error("good-ext")
+    registry.record_error("good-ext")
+
+    state = registry.get_state("good-ext")
+    if state is not ExtensionState.QUARANTINED:
+        errmsg = "Expected QUARANTINED after 2 errors with error_threshold=2, got {}".format(state)
+        raise AssertionError(errmsg)
+
+    return

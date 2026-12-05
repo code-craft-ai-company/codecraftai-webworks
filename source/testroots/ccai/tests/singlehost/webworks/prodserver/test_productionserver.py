@@ -896,3 +896,43 @@ def test_tls_end_to_end():
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()
+
+
+# =============================================================================
+# A reload that fails
+# =============================================================================
+
+class ReplaceFailingWorkerManager:
+    """
+        Stands in for the worker manager; replacing the workers fails like a fork
+        that hits the process limit.
+    """
+
+    def replace_workers(self) -> None:
+        raise BlockingIOError(11, "Resource temporarily unavailable")
+
+
+def test_failed_reload_does_not_leave_the_server_reloading():
+    """
+        A reload whose worker replacement fails leaves the server RUNNING with the
+        workers it has, and the failure reaches the caller.
+    """
+    server = ProductionServer(app=plain_wsgi_app, config=ServerConfig())
+    server._worker_manager = ReplaceFailingWorkerManager()
+    server._state = ServerState.RUNNING
+
+    raised = None
+    try:
+        server._handle_reload()
+    except BlockingIOError as reload_err:
+        raised = reload_err
+
+    if raised is None:
+        errmsg = "Expected the replacement error to propagate"
+        raise AssertionError(errmsg)
+
+    if server.state != ServerState.RUNNING:
+        errmsg = f"Expected the server state RUNNING after a failed reload, got {server.state}"
+        raise AssertionError(errmsg)
+
+    return

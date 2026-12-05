@@ -1158,3 +1158,98 @@ def test_adopting_a_schema_does_not_modify_it():
         raise AssertionError("Expected the adopted schema to be left unmodified")
 
     return
+
+
+# =============================================================================
+# Mythos regressions (MYT-536, MYT-537, MYT-538)
+# =============================================================================
+
+def test_recursive_pydantic_model_keeps_its_definition():
+    """
+        MYT-536: the component schema of a recursive Pydantic model is its
+        definition, not a $ref to itself.
+    """
+    from pydantic import BaseModel
+
+    class PNode(BaseModel):
+        name: str
+        children: List["PNode"] = []
+
+    PNode.model_rebuild()
+
+    converter = SchemaConverter()
+    converter.convert(PNode)
+    definition = converter.get_all_schemas().get("PNode", {})
+
+    if "properties" not in definition:
+        errmsg = f"components.schemas.PNode is {definition!r} (self-reference, no content)"
+        raise AssertionError(errmsg)
+
+    return
+
+
+@dataclass
+class _OrderWithDefaults:
+    item: str
+    due: date = date(2030, 1, 1)
+    price: Decimal = Decimal("1.50")
+
+
+def test_dataclass_defaults_are_json_serialisable():
+    """
+        MYT-537: date and Decimal defaults are written as JSON values.
+    """
+    import json
+
+    converter = SchemaConverter()
+    converter.convert(_OrderWithDefaults)
+    schemas = converter.get_all_schemas()
+
+    json.dumps(schemas, sort_keys=True)
+
+    properties = schemas["_OrderWithDefaults"]["properties"]
+    if properties["due"].get("default") != "2030-01-01" or properties["price"].get("default") != "1.50":
+        errmsg = f"Unexpected defaults: {properties['due']!r} {properties['price']!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_enum_literal_and_collections_are_not_objects():
+    """
+        MYT-538: Enum, Literal, Tuple, Set and bare list fields get their
+        real schemas instead of {'type': 'object'}.
+    """
+    import enum
+
+    from typing import Literal, Set, Tuple
+
+    class _Color(enum.Enum):
+        RED = "red"
+        BLUE = "blue"
+
+    @dataclass
+    class _Item:
+        color: _Color
+        tags: Tuple[str, ...]
+        uniq: Set[int]
+        kind: Literal["a", "b"]
+        raw_list: list
+
+    converter = SchemaConverter()
+    converter.convert(_Item)
+    properties = converter.get_all_schemas()["_Item"]["properties"]
+
+    expected = {
+        "color": {"type": "string", "enum": ["red", "blue"]},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "uniq": {"type": "array", "items": {"type": "integer"}, "uniqueItems": True},
+        "kind": {"type": "string", "enum": ["a", "b"]},
+        "raw_list": {"type": "array", "items": {}},
+    }
+    for name, schema in expected.items():
+        if properties[name] != schema:
+            errmsg = f"Field {name}: expected {schema!r}, got {properties[name]!r}"
+            raise AssertionError(errmsg)
+
+    return

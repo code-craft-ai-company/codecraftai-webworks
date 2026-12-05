@@ -876,3 +876,52 @@ def test_parse_id_token_refetches_jwks_after_provider_key_rotation():
         raise AssertionError(errmsg)
 
     return
+
+
+def test_parse_id_token_rejects_token_without_exp():
+    """
+        MYT-676: an ID token without ``exp`` (REQUIRED by OIDC Core 2) is
+        refused even though its signature, issuer and audience are valid.
+    """
+    import time
+
+    issuer = "https://provider.example.com"
+    client_id = "id-12345"
+
+    claims = {
+        "iss": issuer,
+        "aud": client_id,
+        "sub": "subject-1",
+        "iat": int(time.time()),
+    }
+    id_token_str, jwks = _make_rs256_id_token(claims, kid="no-exp-key")
+
+    client = _make_client()
+    client._resolve_server_metadata = lambda: {'issuer': issuer, 'jwks_uri': 'https://provider.example.com/.well-known/jwks.json'}
+
+    class _StubResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    from ccai.webworks.authentication import oauth as oauth_module
+    from ccai.webworks.security import jsonwebtoken
+
+    raised = False
+    with create_module_patch(oauth_module.http_requests, "get") as http_get:
+        http_get.configure(side_effect=lambda url, timeout=None: _StubResponse(jwks))
+
+        try:
+            client.parse_id_token({"id_token": id_token_str})
+        except jsonwebtoken.JoseError:
+            raised = True
+
+    if not raised:
+        raise AssertionError("parse_id_token accepted an ID token without an 'exp' claim")
+
+    return

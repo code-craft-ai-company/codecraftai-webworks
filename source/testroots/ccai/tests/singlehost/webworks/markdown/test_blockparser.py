@@ -132,3 +132,26 @@ def test_a_closing_run_of_hashes_is_dropped_only_after_a_space():
 
     testbase.assert_equal(heading_texts, ["Title", "Title", "", "Title#", "C# and F#", "a # b"])
     return
+
+
+def test_a_table_wider_than_the_column_cap_is_not_a_table():
+    """
+        **Feature: markdown tables**
+        **Property: a header row with more than MARKDOWN_MAX_TABLE_COLUMNS cells does not start a table, so 6 KB of
+        markdown with 1,000 header cells and 1,000 rows of '|' does not render to megabytes of padded empty cells.**
+    """
+    from ccai.webworks.markdown import MarkdownRenderer
+    from ccai.webworks.markdown.blockparser import MARKDOWN_MAX_TABLE_COLUMNS
+
+    columns = 1000
+    rows = 1000
+    text = "|" + "a|" * columns + "\n|" + "-|" * columns + "\n" + "|\n" * rows
+
+    html = MarkdownRenderer().render(text).html
+
+    testbase.assert_lessthan(len(html), 2_000_000, api="Length of the HTML rendered from a 6 KB table of 1,000 columns (bytes)")
+    testbase.assert_equal(html.count("<table"), 0)
+
+    at_cap = "|" + "a|" * MARKDOWN_MAX_TABLE_COLUMNS + "\n|" + "-|" * MARKDOWN_MAX_TABLE_COLUMNS + "\n|b|\n"
+    testbase.assert_equal(MarkdownRenderer().render(at_cap).html.count("<table"), 1)
+    return

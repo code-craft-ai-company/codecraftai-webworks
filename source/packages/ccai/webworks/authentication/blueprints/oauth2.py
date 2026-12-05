@@ -38,6 +38,7 @@ from urllib.parse import urlencode
 from ccai.webworks.authentication.bearer import (
     JWTError,
     TokenStore,
+    check_jwt_secret_strength,
     decode_jwt,
     encode_jwt,
     generate_token_id,
@@ -1474,7 +1475,8 @@ class OAuth2Blueprint(SecurityBlueprint):
             Validates the provided refresh token: it must be a refresh
             token signed by this blueprint, known to the token store,
             not revoked, and (when the request names a client) issued to
-            that client. Issues a new access token whose scope is the
+            that client. A confidential client the token was issued to
+            must authenticate with its secret. Issues a new access token whose scope is the
             refresh token's scope, or the part of it the request asks
             for.
 
@@ -1501,6 +1503,8 @@ class OAuth2Blueprint(SecurityBlueprint):
             )
             response = cls.format_error(error, status_code=500)
             return response
+
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
 
         invalid_token_error = AuthError(
             error=cls.INVALID_GRANT_ERROR_CODE,
@@ -1578,9 +1582,17 @@ class OAuth2Blueprint(SecurityBlueprint):
             response = cls.format_error(invalid_token_error)
             return response
 
-        if client_secret:
-            presenting_client_id = str(client_id or token_client_id or "")
+        # Client authentication (RFC 6749 section 6): a confidential
+        # client proves itself with its secret, as for the
+        # authorization_code grant; a secret that is presented must be
+        # right.
+        presenting_client_id = str(client_id or token_client_id or "")
+        client = None
+        if presenting_client_id:
             client = cls._get_client(presenting_client_id)
+
+        is_confidential = client is not None and not cls._is_public_client(client)
+        if client_secret or is_confidential:
             if client is None or not cls._authenticate_client(
                 presenting_client_id, client_secret, client
             ):
@@ -1693,6 +1705,8 @@ class OAuth2Blueprint(SecurityBlueprint):
             response = cls.format_error(error, status_code=500)
             return response
 
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
+
         access_token, _ = cls._encode_token(
             subject, scope, cls.TOKEN_TYPE_ACCESS,
             cls.access_token_expires, client_id
@@ -1757,6 +1771,8 @@ class OAuth2Blueprint(SecurityBlueprint):
             )
             response = cls.format_error(error, status_code=500)
             return response
+
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
 
         access_token, _ = cls._encode_token(
             subject, scope, cls.TOKEN_TYPE_ACCESS,

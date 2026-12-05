@@ -84,7 +84,7 @@ class IntConverter:
     a minus sign for negative integers.
     """
     
-    regex: str = r"-?\d+"
+    regex: str = r"-?[0-9]+"
     
     def convert(self, value: str) -> int:
         """
@@ -110,7 +110,7 @@ class FloatConverter:
     preceded by a minus sign.
     """
     
-    regex: str = r"-?\d+\.?\d*"
+    regex: str = r"-?[0-9]+\.?[0-9]*"
     
     def convert(self, value: str) -> float:
         """
@@ -178,8 +178,12 @@ class PathConverter:
         directory. A value such as ``../../etc/passwd`` would walk out of
         that directory, so a path with a ``..`` segment, a backslash (a
         separator on Windows) or a NUL character does not convert, and
-        the route does not match. A ``.`` segment stays inside the
-        directory and is passed on.
+        the route does not match. An absolute path (``/etc/passwd``, from
+        ``/files//etc/passwd``) or a path with a drive or another ``:`` in
+        its first segment (``C:/Windows/win.ini``) replaces the directory
+        it is joined onto, so it does not convert either, on every
+        platform. A ``.`` segment stays inside the directory and is passed
+        on.
         
         Args:
             value: String value from remaining path.
@@ -188,11 +192,19 @@ class PathConverter:
             The input string unchanged.
         
         Raises:
-            ValueError: If the path contains a ``..`` segment, a
+            ValueError: If the path is absolute, has a ``:`` in its first
+                       segment, or contains a ``..`` segment, a
                        backslash or a NUL character.
         """
         if "\\" in value or "\x00" in value:
             raise ValueError("A path parameter may not contain a backslash or a NUL character")
+        
+        if value.startswith("/"):
+            raise ValueError("A path parameter may not be an absolute path")
+        
+        first_segment = value.split("/", 1)[0]
+        if ":" in first_segment:
+            raise ValueError("A path parameter may not start with a drive or another ':' segment")
         
         for segment in value.split("/"):
             if segment == "..":

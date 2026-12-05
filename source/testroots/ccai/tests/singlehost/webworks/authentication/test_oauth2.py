@@ -1742,3 +1742,95 @@ def test_token_scope_becomes_permissions_not_roles():
         raise AssertionError(errmsg)
     
     return
+
+
+# =============================================================================
+# Mythos regressions (MYT-689, MYT-832)
+# =============================================================================
+
+def _authenticator_with_public_code(code_value: str) -> Any:
+    """
+        Create an OAuth2Authenticator holding one code issued to the public
+        client for https://example.com/callback.
+    """
+    client_store = MockOAuth2ClientStore()
+    token_store = MockOAuth2TokenStore()
+    code_store = MockOAuth2AuthorizationCodeStore()
+
+    client_store.add_client(client_id="public_client")
+
+    auth_code = OAuth2AuthorizationCode(
+        code=code_value,
+        client_id="public_client",
+        redirect_uri="https://example.com/callback",
+        scope={"read"},
+        user_id="user123",
+        expires_at=datetime.utcnow() + timedelta(minutes=10)
+    )
+    code_store.add_code(auth_code)
+
+    rtnval = OAuth2Authenticator(
+        client_store=client_store,
+        token_store=token_store,
+        code_store=code_store
+    )
+    return rtnval
+
+
+def test_exchange_without_redirect_uri_is_refused_when_code_has_one():
+    """
+        MYT-689: a code bound to a redirect URI is not redeemed by a token
+        request that leaves redirect_uri out.
+    """
+    authenticator = _authenticator_with_public_code("bound_code")
+
+    token, error = run_async(authenticator.exchange_authorization_code(
+        code="bound_code",
+        client_id="public_client",
+        redirect_uri=None
+    ))
+
+    if token is not None or error is None or error.error != "invalid_grant":
+        errmsg = "Expected invalid_grant for a missing redirect_uri, got token={!r} error={!r}".format(token, error)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_code_is_single_use_even_after_a_failed_exchange():
+    """
+        MYT-689: the code is consumed by the first exchange attempt, so it
+        cannot be redeemed afterwards (or concurrently).
+    """
+    authenticator = _authenticator_with_public_code("one_shot_code")
+
+    run_async(authenticator.exchange_authorization_code(
+        code="one_shot_code",
+        client_id="public_client",
+        redirect_uri="https://attacker.example/cb"
+    ))
+
+    token, error = run_async(authenticator.exchange_authorization_code(
+        code="one_shot_code",
+        client_id="public_client",
+        redirect_uri="https://example.com/callback"
+    ))
+
+    if token is not None:
+        raise AssertionError("A code was redeemed after a failed exchange had used it")
+
+    return
+
+
+def test_non_ascii_code_verifier_is_rejected_not_raised():
+    """
+        MYT-832: a verifier outside the RFC 7636 character set is a failed
+        verification, not a UnicodeEncodeError.
+    """
+    result = verify_code_challenge("vérifier" * 6, "abc", "S256")
+
+    if result is not False:
+        errmsg = "Expected False for a non-ASCII verifier, got {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return

@@ -106,18 +106,25 @@ class ExtensionLoader:
 
         return False
 
-    def discover_from_paths(self, paths: List[Path]) -> List[ExtensionManifest]:
+    def discover_from_paths(self, paths: List[Path], *, strict: bool = False) -> List[ExtensionManifest]:
         """
             Discover extensions from directory paths.
 
             Searches each path for manifest files named extension.yaml,
             extension.yml, or extension.json. Found manifests are parsed
             and validated. Invalid manifests are logged as warnings and
-            skipped.
+            skipped, unless ``strict`` is set.
 
             :param paths: List of directory paths to search for extensions.
+            :param strict: When True, a manifest that cannot be parsed or
+                           does not validate raises instead of being
+                           skipped (for directories an application's
+                           configuration names).
 
             :returns: A list of valid discovered extension manifests.
+
+            :raises ExtensionManifestError: When ``strict`` is True and a
+                                            manifest is invalid.
         """
         discovered = []
 
@@ -136,7 +143,7 @@ class ExtensionLoader:
                 manifest_path = dir_path / manifest_name
 
                 if manifest_path.is_file():
-                    manifest = self._try_load_manifest(manifest_path)
+                    manifest = self._discover_manifest(manifest_path, strict)
                     if manifest is not None:
                         discovered.append(manifest)
                     break
@@ -153,7 +160,7 @@ class ExtensionLoader:
                         manifest_path = sub_path / manifest_name
 
                         if manifest_path.is_file():
-                            manifest = self._try_load_manifest(manifest_path)
+                            manifest = self._discover_manifest(manifest_path, strict)
                             if manifest is not None:
                                 discovered.append(manifest)
                             break
@@ -579,6 +586,25 @@ class ExtensionLoader:
             :returns: True if a lazy factory exists for the name.
         """
         rtnval = name in self._lazy_extensions
+        return rtnval
+
+    def _discover_manifest(self, path: Path, strict: bool) -> Optional[ExtensionManifest]:
+        """
+            Load a manifest found during discovery.
+
+            :param path: Path to the manifest file.
+            :param strict: Raise for an invalid manifest instead of
+                           skipping it.
+
+            :returns: The parsed manifest, or None if it was skipped.
+
+            :raises ExtensionManifestError: When ``strict`` is True and the
+                                            manifest is invalid.
+        """
+        if strict is True:
+            rtnval = self.load_manifest(path)
+        else:
+            rtnval = self._try_load_manifest(path)
         return rtnval
 
     def _try_load_manifest(self, path: Path) -> Optional[ExtensionManifest]:

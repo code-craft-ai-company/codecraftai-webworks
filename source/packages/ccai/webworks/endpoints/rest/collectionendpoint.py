@@ -16,6 +16,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from ccai.webworks.endpoints.descriptor import EndpointDescriptor
+from ccai.webworks.endpoints.rest.errors import HTTP_STATUS_ERROR_CODES, get_http_exception_status
 from ccai.webworks.endpoints.rest.exceptions import ValidationError
 from ccai.webworks.endpoints.rest.middleware import RESTMiddleware
 from ccai.webworks.endpoints.rest.resourceendpoint import ResourceEndpoint
@@ -391,11 +392,7 @@ class CollectionEndpoint(ResourceEndpoint):
                     index,
                     type(e).__name__,
                 )
-                error = RESTError(
-                    error="operation_failed",
-                    message=str(e),
-                    details={"exception_type": type(e).__name__}
-                )
+                error = cls._bulk_item_error(e)
                 processed_results.append((index, item, None, error))
                 failed.append(BulkItemError(
                     index=index,
@@ -415,6 +412,43 @@ class CollectionEndpoint(ResourceEndpoint):
         
         return BulkOperationResult(succeeded=succeeded, failed=failed)
     
+    @classmethod
+    def _bulk_item_error(cls, exception: Exception) -> RESTError:
+        """
+            Describe the failure of one bulk item for the client.
+
+            Only deliberate client errors (a :class:`ValidationError` or a
+            framework HTTP exception with a 4xx status) keep their text.
+            Any other exception is reported with a generic message and no
+            exception details, as a 5xx error is: its text can carry
+            internal data (SQL, paths). The full exception has been logged.
+
+            Args:
+                exception: The exception the item's operation raised.
+
+            Returns:
+                The RESTError for the item.
+        """
+        status_code = get_http_exception_status(exception)
+
+        if isinstance(exception, ValidationError):
+            rtnval = RESTError(
+                error="validation_failed",
+                message=str(exception)
+            )
+        elif status_code is not None and status_code < 500:
+            rtnval = RESTError(
+                error=HTTP_STATUS_ERROR_CODES.get(status_code, "http_{}".format(status_code)),
+                message=str(exception)
+            )
+        else:
+            rtnval = RESTError(
+                error="operation_failed",
+                message="Item could not be processed"
+            )
+
+        return rtnval
+
     @classmethod
     def get_list_query_params(cls) -> Dict[str, Type]:
         """

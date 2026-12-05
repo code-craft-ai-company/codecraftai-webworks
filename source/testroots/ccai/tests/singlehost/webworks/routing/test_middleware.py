@@ -1451,3 +1451,91 @@ def test_extend_appends_entries_without_reordering_by_priority():
 
     assert pipeline.get_names() == ["first", "second"], f"Unexpected names {pipeline.get_names()}"
     return
+
+
+# =============================================================================
+# Error handler of the pipeline (MYT-267)
+# =============================================================================
+
+def _stamping_middleware(request, call_next):
+    """
+        Middleware that marks the response it receives.
+    """
+    response = call_next(request)
+    response.headers["X-Stamp"] = "outer"
+    return response
+
+
+def _error_response(request, exc):
+    """
+        Error handler that answers 500 for any exception.
+    """
+    rtnval = RoutingResponse(status_code=500, body=type(exc).__name__.encode("utf-8"))
+    return rtnval
+
+
+def test_execute_with_error_handler_hands_error_response_to_outer_middleware():
+    """
+        With an error handler, an exception raised below a middleware reaches it
+        as the error handler's response, so its response phase runs.
+    """
+    def failing_handler(req):
+        raise ValueError("boom")
+
+    pipeline = MiddlewarePipeline()
+    pipeline.add(_stamping_middleware, name="stamp")
+
+    response = pipeline.execute(Request(method="GET", path="/"), failing_handler, error_handler=_error_response)
+
+    if response.status_code != 500 or response.headers.get("X-Stamp") != "outer":
+        errmsg = f"Expected the stamped error response, got {response.status_code} {dict(response.headers)}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_execute_async_with_error_handler_hands_error_response_to_outer_middleware():
+    """
+        execute_async turns an exception raised below a middleware into the
+        error handler's response as execute does.
+    """
+    async def failing_handler(req):
+        raise ValueError("boom")
+
+    pipeline = MiddlewarePipeline()
+    pipeline.add(_stamping_middleware, name="stamp")
+
+    response = asyncio.run(
+        pipeline.execute_async(Request(method="GET", path="/"), failing_handler, error_handler=_error_response)
+    )
+
+    if response.status_code != 500 or response.headers.get("X-Stamp") != "outer":
+        errmsg = f"Expected the stamped error response, got {response.status_code} {dict(response.headers)}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_execute_with_error_handler_lets_first_middleware_exception_propagate():
+    """
+        An exception raised by the first middleware itself has no middleware
+        above it and propagates to the caller.
+    """
+    def failing_middleware(request, call_next):
+        raise RuntimeError("first")
+
+    pipeline = MiddlewarePipeline()
+    pipeline.add(failing_middleware, name="first")
+
+    raised = False
+    try:
+        pipeline.execute(Request(method="GET", path="/"), lambda req: RoutingResponse(status_code=200),
+                         error_handler=_error_response)
+    except RuntimeError:
+        raised = True
+
+    if not raised:
+        errmsg = "Expected the first middleware's exception to propagate"
+        raise AssertionError(errmsg)
+
+    return

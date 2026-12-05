@@ -278,6 +278,50 @@ def test_load_configured_loads_manifests_from_paths():
     return
 
 
+def test_load_configured_broken_manifest_is_configuration_error():
+    """
+        MYT-535: a manifest in a configured 'extensions.paths' directory that
+        cannot be parsed is a configuration error, not a skipped warning.
+    """
+    temp_dir = tempfile.mkdtemp()
+
+    try:
+        extension_dir = os.path.join(temp_dir, "broken")
+        os.makedirs(extension_dir)
+        with open(os.path.join(extension_dir, "extension.yaml"), "w") as manifest_file:
+            manifest_file.write(
+                "name: broken\n"
+                "version: \"1.0.0\"\n"
+                "entry_point: {}._ConfiguredExtension\n"
+                "dependencies: auth\n".format(_THIS_MODULE)
+            )
+
+        host = _make_host()
+        settings = ExtensionSettings(paths=[Path(temp_dir)], allowed_packages=["ccai.tests"])
+        _expect_error(ConfigurationError, lambda: host.load_configured(settings))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    return
+
+
+def test_load_configured_directory_without_manifest_is_configuration_error():
+    """
+        MYT-535: a configured 'extensions.paths' directory that holds no
+        manifest is a configuration error.
+    """
+    temp_dir = tempfile.mkdtemp()
+
+    try:
+        host = _make_host()
+        settings = ExtensionSettings(paths=[Path(temp_dir)], allowed_packages=["ccai.tests"])
+        _expect_error(ConfigurationError, lambda: host.load_configured(settings))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+    return
+
+
 # =============================================================================
 # Starting, firing and stopping
 # =============================================================================

@@ -1202,3 +1202,60 @@ def test_to_wsgi_config_maps_unlimited_values():
     wsgi_config.validate()
 
     return
+
+
+# =============================================================================
+# Operational endpoints (MYT-019)
+# =============================================================================
+
+def test_serverconfig_operational_clients_default_to_loopback():
+    """
+        The health and metrics endpoints answer loopback clients by default.
+    """
+    networks = ServerConfig().operational_networks()
+    described = sorted(str(network) for network in networks)
+
+    if described != ["127.0.0.0/8", "::1/128"]:
+        errmsg = f"Expected the loopback networks, got {described}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_serverconfig_operational_clients_public_answers_everyone():
+    """
+        "public" is the explicit opt-out: no network restriction.
+    """
+    config = ServerConfig(operational_clients="public")
+    config.validate()
+
+    if config.operational_networks() is not None:
+        errmsg = "Expected no network restriction for 'public'"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_serverconfig_refuses_invalid_operational_clients():
+    """
+        A value that is not 'loopback', 'public' or a list of networks is refused.
+    """
+    for value in ("everyone", ["10.0.0.0/33"], ["not-a-network"], 42):
+        try:
+            ServerConfig(operational_clients=value).validate()
+        except ConfigurationError:
+            continue
+        errmsg = f"Expected ConfigurationError for operational_clients={value!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_serverconfig_accepts_operational_endpoints_turned_off():
+    """
+        None turns the health or metrics endpoint off.
+    """
+    config = ServerConfig(metrics_path=None, health_check_path=None)
+    config.validate()
+
+    return

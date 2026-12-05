@@ -15,7 +15,8 @@ import io
 import socket
 import random
 import string
-from typing import Any, Dict, List
+import time
+from typing import Any, Dict, List, Optional
 
 from ccai.webworks.wsgi.httpparser import (
     HTTPParser,
@@ -1109,7 +1110,7 @@ def test_parse_request_refuses_headers_over_limit_with_431():
         Test that headers larger than the limit are refused with 431 while being read.
     """
     config = ServerConfig(max_header_size=512)
-    data = b"GET / HTTP/1.1\r\nX-Big: " + b"a" * 5000 + b"\r\n\r\n"
+    data = b"GET / HTTP/1.1\r\nHost: a\r\nX-Big: " + b"a" * 5000 + b"\r\n\r\n"
     
     err = get_parse_error(data, config)
     
@@ -1129,7 +1130,7 @@ def test_parse_request_refuses_too_many_headers_with_431():
         Test that more headers than the limit are refused with 431.
     """
     config = ServerConfig(max_headers=3)
-    data = b"GET / HTTP/1.1\r\n" + b"".join(b"X-H%d: v\r\n" % idx for idx in range(10)) + b"\r\n"
+    data = b"GET / HTTP/1.1\r\nHost: a\r\n" + b"".join(b"X-H%d: v\r\n" % idx for idx in range(10)) + b"\r\n"
     
     err = get_parse_error(data, config)
     
@@ -1149,7 +1150,7 @@ def test_parse_request_refuses_body_over_limit_with_413():
         Test that a Content-Length over the body limit is refused with 413.
     """
     config = ServerConfig(max_request_size=10)
-    data = b"POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello world"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\nhello world"
     
     err = get_parse_error(data, config)
     
@@ -1194,7 +1195,7 @@ def test_parse_request_refuses_body_shorter_than_content_length():
     """
         Test that a body cut short is refused and not handed over truncated.
     """
-    err = get_parse_error(b"POST / HTTP/1.1\r\nContent-Length: 100\r\n\r\nshort")
+    err = get_parse_error(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nshort")
     
     if not isinstance(err, IncompleteRequest):
         errmsg = f"Expected IncompleteRequest, got {type(err).__name__}: {err}"
@@ -1250,7 +1251,7 @@ def test_parse_request_reports_stall_inside_body_as_request_timeout():
         Test that a client that stalls inside the body gets a request timeout.
     """
     parser = HTTPParser()
-    data = b"POST / HTTP/1.1\r\nContent-Length: 100\r\n\r\nshort"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\nshort"
     
     raised = None
     try:
@@ -1286,7 +1287,7 @@ def test_parse_request_refuses_content_length_with_transfer_encoding():
     """
         Test that a request with both Content-Length and Transfer-Encoding is refused.
     """
-    data = b"POST / HTTP/1.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
     
     err = get_parse_error(data)
     
@@ -1301,7 +1302,7 @@ def test_parse_request_refuses_transfer_encoding_that_only_contains_chunked():
     """
         Test that a transfer coding such as 'xchunked' is not taken for chunked.
     """
-    data = b"POST / HTTP/1.1\r\nTransfer-Encoding: xchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
     
     err = get_parse_error(data)
     
@@ -1316,7 +1317,7 @@ def test_parse_request_refuses_transfer_encoding_not_ending_in_chunked():
     """
         Test that a transfer coding list whose last coding is not chunked is refused.
     """
-    data = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
     
     err = get_parse_error(data)
     
@@ -1347,7 +1348,7 @@ def test_parse_request_refuses_lenient_content_length_forms():
         Test that Content-Length values 'int' accepts but HTTP does not are refused.
     """
     for value in (b"+5", b"5_0", b"0x10", b"-5", b"5, 5", b"5.0", b"\xb2"):
-        data = b"POST / HTTP/1.1\r\nContent-Length: " + value + b"\r\n\r\nhello"
+        data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " + value + b"\r\n\r\nhello"
         
         err = get_parse_error(data)
         
@@ -1362,7 +1363,7 @@ def test_parse_request_refuses_conflicting_content_length_headers():
     """
         Test that two Content-Length headers with different values are refused.
     """
-    data = b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 3\r\n\r\nhello"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 3\r\n\r\nhello"
     
     err = get_parse_error(data)
     
@@ -1377,7 +1378,7 @@ def test_parse_request_accepts_repeated_identical_content_length():
     """
         Test that a Content-Length header repeated with the same value is accepted.
     """
-    data = b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello"
     
     environ = parse_raw_request(data)
     
@@ -1392,7 +1393,7 @@ def test_parse_request_honours_content_length_in_any_case():
     """
         Test that the body is read when the Content-Length name is not capitalised as usual.
     """
-    data = b"POST / HTTP/1.1\r\nCONTENT-LENGTH: 5\r\n\r\nhello"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nCONTENT-LENGTH: 5\r\n\r\nhello"
     
     environ = parse_raw_request(data)
     body = environ["wsgi.input"].read()
@@ -1408,7 +1409,7 @@ def test_parse_request_decodes_chunked_body():
     """
         Test that a chunked body is decoded and described by CONTENT_LENGTH.
     """
-    data = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n"
     
     environ = parse_raw_request(data)
     body = environ["wsgi.input"].read()
@@ -1433,7 +1434,7 @@ def test_parse_request_consumes_chunked_trailers():
         Test that the trailers of a chunked body are not parsed as the next request.
     """
     data = (
-        b"POST /first HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        b"POST /first HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
         b"5\r\nhello\r\n0\r\nX-Trailer: GET /smuggled HTTP/1.1\r\n\r\n"
         b"GET /second HTTP/1.1\r\nHost: x\r\n\r\n"
     )
@@ -1455,7 +1456,7 @@ def test_parse_chunked_body_refuses_chunk_size_that_is_not_plain_hex():
         Test that chunk sizes 'int' accepts but HTTP does not are refused.
     """
     for size in (b"0x5", b"+5", b"5_0", b" 5", b"5 "):
-        data = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\nhello\r\n0\r\n\r\n"
+        data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" + size + b"\r\nhello\r\n0\r\n\r\n"
         
         err = get_parse_error(data)
         
@@ -1470,7 +1471,7 @@ def test_parse_chunked_body_refuses_missing_crlf_after_chunk():
     """
         Test that chunk data that is not followed by CRLF is refused.
     """
-    data = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"
     
     err = get_parse_error(data)
     
@@ -1486,7 +1487,7 @@ def test_parse_chunked_body_enforces_body_limit_with_413():
         Test that a chunked body over the body limit is refused with 413.
     """
     config = ServerConfig(max_request_size=4)
-    data = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
     
     err = get_parse_error(data, config)
     
@@ -1682,6 +1683,341 @@ def test_build_environ_keeps_raw_request_target():
     
     if environ.get("REQUEST_URI") != "/files/a%20b?q=1":
         errmsg = f"Expected REQUEST_URI to be the raw target, got {environ.get('REQUEST_URI')!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+# =============================================================================
+# Framing header values (MYT-020)
+# =============================================================================
+
+def assert_request_refused(data: bytes, what: str) -> None:
+    """
+        Parse a raw request that must be refused (any exception), not parsed.
+    """
+    try:
+        environ = parse_raw_request(data)
+    except Exception:
+        return
+    
+    shown = {key: environ.get(key) for key in ("REQUEST_METHOD", "PATH_INFO", "REQUEST_URI", "CONTENT_LENGTH")}
+    errmsg = f"Expected {what} to be refused, it was parsed: {shown}"
+    raise AssertionError(errmsg)
+
+
+def test_parse_request_refuses_vertical_tab_before_chunked():
+    """
+        Test that 'Transfer-Encoding: \\x0bchunked' is refused, not read as chunked.
+    """
+    data = (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \x0bchunked\r\n\r\n"
+            b"5\r\nhello\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n")
+    assert_request_refused(data, "'Transfer-Encoding: \\x0bchunked'")
+    return
+
+
+def test_parse_request_refuses_no_break_space_after_chunked():
+    """
+        Test that 'Transfer-Encoding: chunked\\xa0' is refused, not read as chunked.
+    """
+    data = (b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\xa0\r\n\r\n"
+            b"5\r\nhello\r\n0\r\n\r\n")
+    assert_request_refused(data, "'Transfer-Encoding: chunked\\xa0'")
+    return
+
+
+def test_parse_request_refuses_form_feed_and_nel_around_content_length():
+    """
+        Test that 'Content-Length: \\x0c5\\x85' is refused, not read as 5.
+    """
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: \x0c5\x85\r\n\r\nhello"
+    assert_request_refused(data, "'Content-Length: \\x0c5\\x85'")
+    return
+
+
+def test_parse_request_refuses_content_lengths_differing_by_control_character():
+    """
+        Test that 'Content-Length: 5' and 'Content-Length: 5\\x0b' are not taken as the same value.
+    """
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\x0b\r\n\r\nhello"
+    assert_request_refused(data, "'Content-Length: 5' + 'Content-Length: 5\\x0b'")
+    return
+
+
+def test_parse_request_refuses_folded_transfer_encoding():
+    """
+        Test that an obs-folded Transfer-Encoding is refused.
+    """
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding:\r\n chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    assert_request_refused(data, "an obs-folded Transfer-Encoding")
+    return
+
+
+def test_parse_request_refuses_folded_content_length():
+    """
+        Test that an obs-folded Content-Length is refused.
+    """
+    data = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n 5\r\n\r\nhello"
+    assert_request_refused(data, "an obs-folded Content-Length")
+    return
+
+
+def test_parse_headers_strips_only_spaces_and_tabs_around_value():
+    """
+        Test that a header value keeps characters other than space and tab at its ends.
+    """
+    parser = HTTPParser()
+    headers = parser.parse_headers([b"X-Note: \t value\xa0 \t\r\n"])
+    
+    if headers.get("X-Note") != "value\xa0":
+        errmsg = f"Expected only space and tab stripped, got {headers.get('X-Note')!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+# =============================================================================
+# Request body deadline (MYT-268)
+# =============================================================================
+
+class TricklingSocket:
+    """
+        Mock socket that sends the request head at once and then one body byte
+        per interval, each just in time for the per-read timeout.
+    """
+    
+    def __init__(self, head: bytes, body: bytes, interval: float):
+        """
+            Construct a trickling socket.
+        """
+        self._chunks = [head] + [body[index:index + 1] for index in range(len(body))]
+        self._interval = interval
+        self._first = True
+        return
+    
+    def settimeout(self, value: Any) -> None:
+        return
+    
+    def recv(self, size: int) -> bytes:
+        """
+            Read the head, then one body byte after each interval.
+        """
+        if len(self._chunks) == 0:
+            return b""
+        
+        if self._first:
+            self._first = False
+        else:
+            time.sleep(self._interval)
+        
+        rtnval = self._chunks.pop(0)
+        return rtnval
+
+
+def test_parse_request_times_out_body_sent_a_byte_at_a_time():
+    """
+        Test that the body of a request has a total deadline (body_timeout), so a
+        client that sends a byte just before each read times out is refused with 408.
+    """
+    body = b"x" * 20
+    head = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 20\r\n\r\n"
+    sock = TricklingSocket(head, body, interval=0.2)
+    
+    config = ServerConfig(timeout=30, body_timeout=1)
+    parser = HTTPParser(config)
+    reader = SocketReader(sock, read_ahead=False)
+    reader.set_timeout(30)
+    reader.set_deadline(30)
+    
+    started = time.monotonic()
+    raised = None
+    try:
+        parser.parse_request(reader, CLIENT_ADDR, SERVER_ADDR)
+    except RequestTimeout as timeout_err:
+        raised = timeout_err
+    elapsed = time.monotonic() - started
+    
+    if raised is None:
+        errmsg = f"Expected RequestTimeout for a body trickled over {elapsed:.1f} s with body_timeout=1"
+        raise AssertionError(errmsg)
+    
+    if raised.status_code != 408:
+        errmsg = f"Expected 408, got {raised.status_code}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_body_timeout_defaults_to_sixty_seconds():
+    """
+        Test the default of the request body deadline.
+    """
+    config = ServerConfig()
+    
+    if config.body_timeout != 60:
+        errmsg = f"Expected body_timeout 60, got {config.body_timeout}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+# =============================================================================
+# Strict request line and Host (MYT-679)
+# =============================================================================
+
+def test_parse_request_refuses_bare_carriage_return_in_target():
+    """
+        Test that a bare CR in the request target is refused.
+    """
+    assert_request_refused(b"GET /a\rINJECTED-LOG-LINE HTTP/1.1\r\nHost: a\r\n\r\n", "a bare CR in the target")
+    return
+
+
+def test_parse_request_refuses_control_characters_in_target():
+    """
+        Test that an escape character in the request target is refused.
+    """
+    assert_request_refused(b"GET /\x1b[2Jx HTTP/1.1\r\nHost: a\r\n\r\n", "an ESC in the target")
+    return
+
+
+def test_parse_request_refuses_spaces_in_target():
+    """
+        Test that a request line with more than two spaces is refused.
+    """
+    assert_request_refused(b"GET /a 200 0.001s HTTP/1.1\r\nHost: a\r\n\r\n", "spaces in the target")
+    return
+
+
+def test_parse_request_line_keeps_method_case_and_refuses_lower_case_with_501():
+    """
+        Test that methods are case-sensitive: 'get' is not GET and is answered 501.
+    """
+    err = get_parse_error(b"get / HTTP/1.1\r\nHost: a\r\n\r\n")
+    
+    if not isinstance(err, RequestParseError) or err.status_code != 501:
+        errmsg = f"Expected a 501 RequestParseError, got {type(err).__name__}: {err}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_parse_request_refuses_lower_case_http_version():
+    """
+        Test that the HTTP version is spelled exactly.
+    """
+    assert_request_refused(b"GET / http/1.1\r\nHost: a\r\n\r\n", "a lower case HTTP version")
+    return
+
+
+def test_parse_request_refuses_http11_without_host():
+    """
+        Test that an HTTP/1.1 request without Host is refused with 400 (RFC 9112 section 3.2).
+    """
+    err = get_parse_error(b"GET / HTTP/1.1\r\n\r\n")
+    
+    if not isinstance(err, RequestParseError) or err.status_code != 400:
+        errmsg = f"Expected a 400 RequestParseError, got {type(err).__name__}: {err}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_parse_request_accepts_http10_without_host():
+    """
+        Test that an HTTP/1.0 request needs no Host.
+    """
+    environ = parse_raw_request(b"GET /old HTTP/1.0\r\n\r\n")
+    
+    if environ.get("PATH_INFO") != "/old":
+        errmsg = f"Expected the HTTP/1.0 request to be parsed, got {environ.get('PATH_INFO')!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+# =============================================================================
+# Expect: 100-continue (MYT-843)
+# =============================================================================
+
+class ExpectingClientSocket:
+    """
+        Mock socket of a client that sends its head, then its body; records what
+        the server sent before the body was read.
+    """
+    
+    def __init__(self, head: bytes, body: bytes):
+        """
+            Construct the socket.
+        """
+        self._chunks = [head, body]
+        self.sent: List[bytes] = []
+        self.sent_before_body: Optional[bytes] = None
+        return
+    
+    def settimeout(self, value: Any) -> None:
+        return
+    
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(data)
+        return
+    
+    def recv(self, size: int) -> bytes:
+        if len(self._chunks) == 0:
+            return b""
+        if len(self._chunks) == 1:
+            self.sent_before_body = b"".join(self.sent)
+        rtnval = self._chunks.pop(0)
+        return rtnval
+
+
+def test_parse_request_sends_100_continue_before_reading_the_body():
+    """
+        Test that a request with 'Expect: 100-continue' gets the interim response
+        before the server waits for the body.
+    """
+    sock = ExpectingClientSocket(
+        b"POST /upload HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        b"hello",
+    )
+    environ = HTTPParser().parse_request(sock, CLIENT_ADDR, SERVER_ADDR)
+    
+    if sock.sent_before_body != b"HTTP/1.1 100 Continue\r\n\r\n":
+        errmsg = f"Expected '100 Continue' before the body was read, got {sock.sent_before_body!r}"
+        raise AssertionError(errmsg)
+    
+    if environ["wsgi.input"].read() != b"hello":
+        errmsg = "Expected the body to be read after the interim response"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_parse_request_sends_no_100_continue_to_http10_client():
+    """
+        Test that Expect is ignored in an HTTP/1.0 request.
+    """
+    sock = ExpectingClientSocket(
+        b"POST /upload HTTP/1.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+        b"hello",
+    )
+    HTTPParser().parse_request(sock, CLIENT_ADDR, SERVER_ADDR)
+    
+    if len(sock.sent) != 0:
+        errmsg = f"Expected nothing sent to an HTTP/1.0 client, got {sock.sent!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_parse_request_refuses_unknown_expectation_with_417():
+    """
+        Test that an expectation other than 100-continue is answered 417.
+    """
+    err = get_parse_error(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: something-else\r\n\r\nhello")
+    
+    if not isinstance(err, RequestParseError) or err.status_code != 417:
+        errmsg = f"Expected a 417 RequestParseError, got {type(err).__name__}: {err}"
         raise AssertionError(errmsg)
     
     return

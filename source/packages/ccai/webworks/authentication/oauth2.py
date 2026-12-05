@@ -19,6 +19,7 @@ __credits__ = []
 import base64
 import hashlib
 import logging
+import re
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -413,6 +414,11 @@ def generate_code_challenge(
     return challenge
 
 
+#: RFC 7636 section 4.1 unreserved characters of a code verifier (and of an
+#: S256 / plain code challenge).
+_PKCE_UNRESERVED_PATTERN = re.compile(r"[A-Za-z0-9\-._~]+")
+
+
 def verify_code_challenge(
     code_verifier: str,
     code_challenge: str,
@@ -425,17 +431,29 @@ def verify_code_challenge(
         :param code_challenge: The code challenge from the authorization request.
         :param method: The challenge method ("plain" or "S256").
         
-        :returns: True if the code verifier matches the challenge, False otherwise.
+        :returns: True if the code verifier matches the challenge, False
+                  otherwise, including for a verifier or challenge that is
+                  not a string of RFC 7636 unreserved characters
+                  (``[A-Za-z0-9-._~]``).
     """
+    if not isinstance(code_verifier, str) or not isinstance(code_challenge, str) or not isinstance(method, str):
+        return False
+    
+    if _PKCE_UNRESERVED_PATTERN.fullmatch(code_verifier) is None:
+        return False
+    
+    if _PKCE_UNRESERVED_PATTERN.fullmatch(code_challenge) is None:
+        return False
+    
     if method.lower() == "plain":
-        return code_verifier == code_challenge
+        return secrets.compare_digest(code_verifier.encode("ascii"), code_challenge.encode("ascii"))
     
     if method.upper() == "S256":
         expected_challenge = generate_code_challenge(
             code_verifier,
             PKCEMethod.S256
         )
-        return secrets.compare_digest(expected_challenge, code_challenge)
+        return secrets.compare_digest(expected_challenge.encode("ascii"), code_challenge.encode("ascii"))
     
     return False
 
@@ -744,9 +762,19 @@ class OAuth2Authenticator:
                 error_description="Invalid authorization code"
             )
         
+        # A code is good for one attempt (RFC 6749 section 4.1.2): it is
+        # deleted before anything else is awaited, so two concurrent
+        # exchanges of the same code cannot both succeed. Only the
+        # exchange that deleted it may go on.
+        was_deleted = await self._code_store.delete_code(code)
+        if was_deleted is False:
+            return None, OAuth2Error(
+                error="invalid_grant",
+                error_description="Invalid authorization code"
+            )
+        
         # Check if code is expired
         if auth_code.is_expired:
-            await self._code_store.delete_code(code)
             return None, OAuth2Error(
                 error="invalid_grant",
                 error_description="Authorization code has expired"
@@ -759,8 +787,10 @@ class OAuth2Authenticator:
                 error_description="Authorization code was not issued to this client"
             )
         
-        # Verify redirect_uri matches
-        if redirect_uri and auth_code.redirect_uri != redirect_uri:
+        # Verify redirect_uri matches: a code bound to a redirect URI is
+        # only redeemed by a request that names the same one (RFC 6749
+        # section 4.1.3), so leaving it out is a mismatch too.
+        if auth_code.redirect_uri and auth_code.redirect_uri != redirect_uri:
             return None, OAuth2Error(
                 error="invalid_grant",
                 error_description="Redirect URI mismatch"
@@ -788,9 +818,6 @@ class OAuth2Authenticator:
                 error="invalid_grant",
                 error_description="PKCE is required"
             )
-        
-        # Delete the code (single use)
-        await self._code_store.delete_code(code)
         
         # Generate tokens
         token = self._generate_token(

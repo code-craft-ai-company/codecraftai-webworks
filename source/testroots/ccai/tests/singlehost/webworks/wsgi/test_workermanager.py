@@ -589,3 +589,85 @@ def test_replace_workers_starts_new_workers_and_retires_old_ones():
         raise AssertionError(errmsg)
     
     return
+
+
+class SpawnFailingWorkerManager(WorkerManager):
+    """
+        A worker manager whose workers are fake process IDs; the spawn given by
+        'fail_on' (1-based, counted from the last reset) raises like a fork that
+        hits the process limit.
+    """
+    
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.next_pid = 101
+        self.spawn_calls = 0
+        self.fail_on: Optional[int] = None
+        return
+    
+    def _fake_spawn(self, worker_id: int) -> int:
+        self.spawn_calls += 1
+        if self.fail_on is not None and self.spawn_calls == self.fail_on:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        pid = self.next_pid
+        self.next_pid += 1
+        return pid
+    
+    def _spawn_worker_fork(self, worker_id: int) -> int:
+        return self._fake_spawn(worker_id)
+    
+    def _spawn_worker_spawn(self, worker_id: int) -> int:
+        return self._fake_spawn(worker_id)
+
+
+def test_replace_workers_keeps_the_worker_count_when_a_spawn_fails():
+    """
+        Test that a reload whose third new worker fails to start stops only as many
+        old workers as new ones started, so the configured number keeps serving.
+    """
+    import ccai.webworks.wsgi.workermanager as workermanager_module
+    from ccai.testbase.mocking import create_module_patch
+    
+    config = ServerConfig(host="127.0.0.1", port=0, workers=4)
+    listener = SocketListener(config)
+    manager = SpawnFailingWorkerManager(create_simple_app(), listener, config)
+    manager._running = True
+    
+    for _ in range(4):
+        manager._spawn_worker()
+    
+    manager.next_pid = 201
+    manager.spawn_calls = 0
+    manager.fail_on = 3
+    
+    signalled: List[int] = []
+    
+    def record_kill(pid: int, sig: int) -> None:
+        signalled.append(pid)
+        return
+    
+    # The workers are fake process IDs, no signal may leave the test
+    os_patch = create_module_patch(workermanager_module, "os")
+    os_mock = os_patch.activate()
+    os_mock.configure(recursive=True)
+    os_mock.mock_context().mock_method("kill", side_effect=record_kill)
+    
+    raised = None
+    try:
+        manager.replace_workers()
+    except BlockingIOError as spawn_err:
+        raised = spawn_err
+    finally:
+        os_patch.deactivate()
+    
+    serving = sorted(pid for pid in manager._workers if pid not in signalled)
+    
+    if raised is None:
+        errmsg = "Expected the spawn error to propagate to the caller of replace_workers"
+        raise AssertionError(errmsg)
+    
+    if serving != [103, 104, 201, 202]:
+        errmsg = f"Expected 4 workers left serving (2 old, 2 new), got {serving} (signalled: {sorted(signalled)})"
+        raise AssertionError(errmsg)
+    
+    return

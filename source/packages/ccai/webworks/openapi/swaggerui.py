@@ -74,6 +74,23 @@ SWAGGER_UI_HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def _js_string_body(value: Any) -> str:
+    """
+        Escape a value for use between the double quotes of a JavaScript
+        string inside an HTML ``<script>`` element.
+
+        :param value: The value (converted with ``str()``).
+
+        :returns: The escaped text, without the surrounding quotes. ``<``,
+                  ``>`` and ``&`` are written as ``\\u`` escapes so the text
+                  cannot close the script element.
+    """
+    quoted = json.dumps(str(value))
+    body = quoted[1:-1]
+    body = body.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return body
+
+
 class SwaggerUIBlueprint(RestBlueprint):
     """
         Blueprint that serves Swagger UI from bundled assets and the
@@ -252,9 +269,13 @@ class SwaggerUIBlueprint(RestBlueprint):
             path, and all Swagger UI options.  The generated HTML references
             only local asset paths and contains no external CDN URLs.
 
+            Text placed in HTML is HTML-escaped and text placed in the
+            script is written as an escaped JavaScript string, so a title
+            or path with quotes or markup cannot break out of the page.
+
             :returns: A string containing the complete HTML page.
         """
-        title = self.generator.info.title
+        title = html.escape(str(self.generator.info.title))
 
         try_it_out_js = "true" if self.try_it_out else "false"
         filter_js = "true" if self.filter else "false"
@@ -264,24 +285,24 @@ class SwaggerUIBlueprint(RestBlueprint):
             if isinstance(value, bool):
                 js_value = "true" if value else "false"
             elif isinstance(value, str):
-                js_value = f'"{value}"'
+                js_value = '"{}"'.format(_js_string_body(value))
             else:
                 js_value = str(value)
             extra_config_parts.append(f"{key}: {js_value}")
 
         extra_config = ",\n                ".join(extra_config_parts)
 
-        html = SWAGGER_UI_HTML_TEMPLATE.format(
+        page = SWAGGER_UI_HTML_TEMPLATE.format(
             title=title,
-            spec_url=self.spec_path,
-            static_path=self.static_path,
+            spec_url=_js_string_body(self.spec_path),
+            static_path=html.escape(str(self.static_path)),
             try_it_out=try_it_out_js,
-            doc_expansion=self.doc_expansion,
+            doc_expansion=_js_string_body(self.doc_expansion),
             filter=filter_js,
             extra_config=extra_config,
         )
 
-        return html
+        return page
 
     def get_descriptors(self) -> List[EndpointDescriptor]:
         """

@@ -9,12 +9,15 @@
 
 import importlib
 import logging
+import time
 import traceback
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Deque, Dict, List, Optional, TYPE_CHECKING
+
+from ccai.errors.exceptions import ConfigurationError
 
 from ccai.webworks.extensibility.configuration import apply_config_defaults
 from ccai.webworks.extensibility.configuration import apply_env_overrides
@@ -39,6 +42,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger("ccai.webworks.extensibility.registry")
 
 
+#: Errors within :data:`DEFAULT_ERROR_WINDOW_SECONDS` that quarantine an
+#: extension.
+DEFAULT_ERROR_THRESHOLD: int = 5
+
+#: Length of the sliding window, in seconds, in which errors are counted
+#: towards quarantine. Errors further apart never add up, so a long-running
+#: application does not quarantine an extension for occasional failures.
+DEFAULT_ERROR_WINDOW_SECONDS: float = 60.0
+
+
 class ExtensionRegistry:
     """
         Central registry for managing extensions.
@@ -54,13 +67,28 @@ class ExtensionRegistry:
         contexts are frozen when initialize_all() completes. The hook
         callbacks of an extension that is disabled or quarantined are
         suspended, and a hook callback that raises counts as an error of
-        its extension, so repeated failures lead to quarantine.
+        its extension, so repeated failures lead to quarantine:
+        ``error_threshold`` errors within ``error_window_seconds``. The
+        request-gating hooks of a quarantined extension fail closed (see
+        :class:`HookManager`).
 
         :param app_context: The application context for creating extension contexts.
         :param safe_mode: When True, only core extensions are initialized.
+        :param error_threshold: Errors within the window that quarantine an
+                                extension.
+        :param error_window_seconds: Length of the sliding error window in
+                                     seconds; None counts errors over the
+                                     registry's lifetime.
     """
 
-    def __init__(self, app_context: Any, safe_mode: bool = False):
+    def __init__(
+        self,
+        app_context: Any,
+        safe_mode: bool = False,
+        *,
+        error_threshold: int = DEFAULT_ERROR_THRESHOLD,
+        error_window_seconds: Optional[float] = DEFAULT_ERROR_WINDOW_SECONDS
+    ):
         self._app_context = app_context
         self._extensions: Dict[str, 'Extension'] = {}
         self._extension_states: Dict[str, ExtensionState] = {}
@@ -68,10 +96,47 @@ class ExtensionRegistry:
         self._extension_points: Dict[str, ExtensionPointDefinition] = {}
         self._contributions: Dict[str, List[Any]] = {}
         self._error_counts: Dict[str, int] = {}
-        self._error_threshold: int = 5
+        self._error_times: Dict[str, Deque[float]] = {}
+        self._error_threshold: int = DEFAULT_ERROR_THRESHOLD
+        self._error_window_seconds: Optional[float] = DEFAULT_ERROR_WINDOW_SECONDS
         self._safe_mode: bool = safe_mode
         self._services: Dict[str, Any] = {}
         self._contexts: Dict[str, ExtensionContext] = {}
+        self.configure_quarantine(error_threshold=error_threshold, error_window_seconds=error_window_seconds)
+        return
+
+    def configure_quarantine(
+        self,
+        *,
+        error_threshold: int,
+        error_window_seconds: Optional[float]
+    ) -> None:
+        """
+            Set how many errors, within how long, quarantine an extension.
+
+            :param error_threshold: Errors within the window that quarantine
+                                    an extension; at least 1.
+            :param error_window_seconds: Length of the sliding window in
+                                         seconds (greater than 0), or None to
+                                         count errors over the registry's
+                                         lifetime.
+
+            :raises ConfigurationError: If a value is out of range.
+        """
+        if isinstance(error_threshold, bool) or not isinstance(error_threshold, int) or error_threshold < 1:
+            errmsg = "ExtensionRegistry: error_threshold must be an integer >= 1, got {!r}".format(error_threshold)
+            raise ConfigurationError(errmsg)
+
+        if error_window_seconds is not None:
+            if isinstance(error_window_seconds, bool) or not isinstance(error_window_seconds, (int, float)) \
+                    or error_window_seconds <= 0:
+                errmsg = "ExtensionRegistry: error_window_seconds must be a number > 0 or None, got {!r}".format(
+                    error_window_seconds
+                )
+                raise ConfigurationError(errmsg)
+
+        self._error_threshold = error_threshold
+        self._error_window_seconds = error_window_seconds
         return
 
     def register(self, extension: 'Extension') -> None:
@@ -480,8 +545,11 @@ class ExtensionRegistry:
 
         extension = self._extensions[name]
 
-        # Whatever deactivate() does, a disabled extension's hooks do not run
+        # Whatever deactivate() does, a disabled extension's hooks do not
+        # run; disabling it is a deliberate decision, so a quarantined
+        # extension stops failing closed.
         self._hook_manager.suspend_extension(name)
+        self._hook_manager.clear_quarantine(name)
 
         try:
             extension.deactivate()
@@ -602,9 +670,10 @@ class ExtensionRegistry:
             Record an error for an extension and quarantine if threshold exceeded.
 
             Increments the error count for the named extension. If the
-            error count exceeds the configured threshold, the extension
-            is quarantined: its state is set to QUARANTINED and its hook
-            callbacks stop running.
+            errors within the error window reach the configured threshold,
+            the extension is quarantined: its state is set to QUARANTINED,
+            its hook callbacks stop running, and its request-gating
+            callbacks fail closed.
 
             :param name: The extension name.
         """
@@ -613,14 +682,30 @@ class ExtensionRegistry:
 
         self._error_counts[name] = self._error_counts[name] + 1
 
-        current_count = self._error_counts[name]
+        now = time.monotonic()
+        error_times = self._error_times.get(name)
+        if error_times is None:
+            error_times = deque()
+            self._error_times[name] = error_times
+        error_times.append(now)
+
+        if self._error_window_seconds is not None:
+            window_start = now - self._error_window_seconds
+            while len(error_times) > 0 and error_times[0] < window_start:
+                error_times.popleft()
+
+        # Only the newest threshold entries are ever needed.
+        while len(error_times) > self._error_threshold:
+            error_times.popleft()
+
+        current_count = len(error_times)
 
         if current_count >= self._error_threshold:
             self._extension_states[name] = ExtensionState.QUARANTINED
-            self._hook_manager.suspend_extension(name)
+            self._hook_manager.quarantine_extension(name)
             logger.warning(
-                "Extension '%s' has been quarantined after %d errors (threshold: %d)",
-                name, current_count, self._error_threshold
+                "Extension '%s' has been quarantined after %d errors (threshold: %d, window: %s seconds)",
+                name, current_count, self._error_threshold, self._error_window_seconds
             )
 
         return

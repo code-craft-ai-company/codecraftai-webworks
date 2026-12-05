@@ -603,10 +603,14 @@ class ProductionServer(WSGIServer):
         self._state = ServerState.RELOADING
         _logger.info("Production server reloading: replacing the workers")
 
-        self._application_loader.call_on_reload()
-        self._worker_manager.replace_workers()
+        # A reload that fails part way leaves the server serving with the
+        # workers it has, so it is running again either way.
+        try:
+            self._application_loader.call_on_reload()
+            self._worker_manager.replace_workers()
+        finally:
+            self._state = ServerState.RUNNING
 
-        self._state = ServerState.RUNNING
         return
 
     def _release(self) -> None:

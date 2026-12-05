@@ -17,8 +17,10 @@
       down when workers are recycled and the directory does not fill up,
     - a scrape merges ``retired.json`` and the files of the live workers.
 
-    ``retired.json`` lists the processes it already contains, so a scrape that
-    runs while the master folds a worker in counts that worker exactly once.
+    ``retired.json`` lists the worker snapshots it already contains (by the
+    instance ID of the worker's collector, which a later worker that gets the
+    same process ID does not share), so a scrape that runs while the master
+    folds a worker in counts that worker exactly once.
 """
 
 import json
@@ -26,7 +28,7 @@ import logging
 import os
 import threading
 
-from typing import Any, Dict, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, Set, TYPE_CHECKING
 
 from ccai.webworks.prodserver.metricscollector import MetricsCollector
 
@@ -41,6 +43,14 @@ _logger = logging.getLogger("webworks.prodserver.metricsstore")
 WORKER_FILE_PREFIX = "worker-"
 WORKER_FILE_SUFFIX = ".json"
 RETIRED_FILE_NAME = "retired.json"
+
+# Key in a worker snapshot: the instance ID of the worker's collector
+SNAPSHOT_INSTANCE_KEY = "instance_id"
+
+# The retired file lists the instance IDs of the last this many workers it
+# folded in. A scrape needs an ID only while it may still read the worker
+# file next to the retired file, which is the most recent retirements.
+MAX_MERGED_INSTANCES = 1024
 
 # Seconds between two snapshots the writer thread of a worker writes
 DEFAULT_WRITE_INTERVAL: float = 1.0
@@ -110,6 +120,7 @@ class MetricsStore:
             pid = os.getpid()
 
         state = collector.export_state()
+        state[SNAPSHOT_INSTANCE_KEY] = collector.instance_id
 
         with self._write_lock:
             self._write_json(self.worker_file(pid), state)
@@ -194,18 +205,28 @@ class MetricsStore:
 
         retired = self._read_json(os.path.join(self._directory, RETIRED_FILE_NAME))
         if retired is None:
-            retired = {"merged_pids": [], "state": {}}
+            retired = {"merged_pids": [], "merged_instances": [], "state": {}}
 
         merged_pids = set(retired.get("merged_pids", []))
+        merged_instances = list(retired.get("merged_instances", []))
 
-        if worker_state is not None and pid not in merged_pids:
+        if worker_state is not None and not self._is_merged(pid, worker_state, merged_pids, merged_instances):
             collector = MetricsCollector(self._config)
             collector.merge_state(retired.get("state", {}), include_gauges=False)
             collector.merge_state(worker_state, include_gauges=False)
 
+            # The process IDs list what was folded in; a snapshot with an
+            # instance ID is recognised by that ID, as the process ID may be
+            # given to a new worker
             merged_pids.add(pid)
+            instance_id = worker_state.get(SNAPSHOT_INSTANCE_KEY)
+            if isinstance(instance_id, str):
+                merged_instances.append(instance_id)
+                merged_instances = merged_instances[-MAX_MERGED_INSTANCES:]
+
             retired = {
                 "merged_pids": sorted(merged_pids),
+                "merged_instances": merged_instances,
                 "state": collector.export_state(),
             }
 
@@ -244,19 +265,47 @@ class MetricsStore:
         # before it removes a worker file, so a worker missing above is in it.
         retired = self._read_json(os.path.join(self._directory, RETIRED_FILE_NAME))
         merged_pids: Set[int] = set()
+        merged_instances: List[str] = []
 
         collector = MetricsCollector(self._config)
 
         if retired is not None:
             merged_pids = set(retired.get("merged_pids", []))
+            merged_instances = list(retired.get("merged_instances", []))
             collector.merge_state(retired.get("state", {}), include_gauges=False)
 
         for pid, state in live_states.items():
-            if pid in merged_pids:
+            if self._is_merged(pid, state, merged_pids, merged_instances):
                 continue
             collector.merge_state(state, include_gauges=True)
 
         return collector
+
+    @staticmethod
+    def _is_merged(pid: int, state: Dict[str, Any], merged_pids: Set[int], merged_instances: List[str]) -> bool:
+        """
+            Decide whether a worker snapshot is already part of the retired totals.
+
+            A snapshot is known by the instance ID of the collector that wrote
+            it: the operating system may give the process ID of a retired
+            worker to a new one, whose requests must still be counted. A
+            snapshot without an instance ID is known by its process ID.
+
+            :param pid: The worker process of the snapshot.
+            :param state: The snapshot.
+            :param merged_pids: Process IDs of the snapshots in the retired totals.
+            :param merged_instances: Instance IDs of the snapshots in the retired totals.
+
+            :returns: True when the snapshot was folded into the retired totals.
+        """
+        instance_id = state.get(SNAPSHOT_INSTANCE_KEY)
+
+        if isinstance(instance_id, str):
+            rtnval = instance_id in merged_instances
+        else:
+            rtnval = pid in merged_pids
+
+        return rtnval
 
     # =========================================================================
     # Files

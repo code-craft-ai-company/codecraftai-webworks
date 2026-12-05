@@ -1408,3 +1408,45 @@ def test_list_query_params_are_declared_for_documentation():
 
     if declared != {"page": int, "page_size": int, "sort": str, "author": str}:
         raise AssertionError(f"Unexpected query parameters: {declared}")
+
+
+# =============================================================================
+# Bulk item errors do not leak internal exception text (MYT-263)
+# =============================================================================
+
+def test_bulk_failure_does_not_leak_exception_text():
+    """
+        MYT-263: an unexpected exception of a bulk item is reported to the
+        client with a generic message and without its type.
+    """
+    secret = '(psycopg2.errors.UniqueViolation) duplicate key "users_email_key" [SQL: INSERT INTO users ...]'
+
+    def operation(index: int, item: Any) -> Any:
+        if index == 1:
+            raise RuntimeError(secret)
+        return item
+
+    result = CollectionEndpoint.execute_bulk_operation([{"a": 1}, {"a": 2}], operation)
+    error = result.failed[0].error
+
+    if "INSERT INTO users" in str(error.message):
+        raise AssertionError(f"Internal exception text returned to the client: {error.message!r}")
+    if "RuntimeError" in repr(error.details):
+        raise AssertionError(f"Exception type returned to the client: {error.details!r}")
+
+
+def test_bulk_validation_error_keeps_its_message():
+    """
+        MYT-263: a deliberate client error (ValidationError) of a bulk item
+        keeps its message.
+    """
+    from ccai.webworks.endpoints.rest.exceptions import ValidationError
+
+    def operation(index: int, item: Any) -> Any:
+        raise ValidationError(message="email is already registered")
+
+    result = CollectionEndpoint.execute_bulk_operation([{"a": 1}], operation)
+    error = result.failed[0].error
+
+    if "email is already registered" not in str(error.message):
+        raise AssertionError(f"Expected the validation message, got {error.message!r}")

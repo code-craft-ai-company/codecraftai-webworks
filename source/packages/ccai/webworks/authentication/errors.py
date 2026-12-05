@@ -18,7 +18,7 @@ __credits__ = []
 import logging
 import re
 import time
-from collections import defaultdict
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Lock
@@ -209,38 +209,48 @@ class AccountLockedError(AuthenticationError):
 # These patterns require an assignment operator (=, :) or quotes to avoid false positives
 # on natural language text like "The token is invalid"
 _SENSITIVE_PATTERNS: List[Tuple[Pattern, str]] = [
-    # Password patterns - require = or : followed by value
-    (re.compile(r'password\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'password=[REDACTED]'),
-    (re.compile(r'passwd\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'passwd=[REDACTED]'),
-    (re.compile(r'pwd\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'pwd=[REDACTED]'),
-    
-    # Token patterns - require = or : followed by value
-    (re.compile(r'token\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'token=[REDACTED]'),
-    (re.compile(r'access_token\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'access_token=[REDACTED]'),
-    (re.compile(r'refresh_token\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'refresh_token=[REDACTED]'),
-    (re.compile(r'id_token\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'id_token=[REDACTED]'),
-    
-    # API key patterns - require = or : followed by value
-    (re.compile(r'api[_-]?key\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'api_key=[REDACTED]'),
-    (re.compile(r'apikey\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'apikey=[REDACTED]'),
-    
-    # Secret patterns - require = or : followed by value
-    (re.compile(r'secret\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'secret=[REDACTED]'),
-    (re.compile(r'client_secret\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'client_secret=[REDACTED]'),
-    
     # Authorization header (Base64 encoded credentials)
     (re.compile(r'Authorization\s*[":=]\s*["\']?Basic\s+[A-Za-z0-9+/=]+["\']?', re.IGNORECASE), 'Authorization=Basic [REDACTED]'),
     (re.compile(r'Authorization\s*[":=]\s*["\']?Bearer\s+[^\s"\']+["\']?', re.IGNORECASE), 'Authorization=Bearer [REDACTED]'),
-    
-    # Credential patterns - require = or : followed by value
-    (re.compile(r'credential[s]?\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'credentials=[REDACTED]'),
-    
-    # Session ID patterns - require = or : followed by value
-    (re.compile(r'session[_-]?id\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'session_id=[REDACTED]'),
-    
-    # Nonce patterns - require = or : followed by value
-    (re.compile(r'nonce\s*[":=]\s*["\']?[^"\'\s,}]+["\']?', re.IGNORECASE), 'nonce=[REDACTED]'),
 ]
+
+# Names whose assigned value is a credential: ``name=value``,
+# ``name: value`` and the JSON / quoted forms ``"name": "value"``. Longer
+# names come first so ``access_token`` is matched as a whole.
+_SENSITIVE_NAMES = (
+    r'client_secret', r'access_token', r'refresh_token', r'id_token',
+    r'api[_-]?key', r'apikey', r'session[_-]?id', r'credentials?',
+    r'password', r'passwd', r'pwd', r'token', r'secret', r'nonce',
+)
+
+# The name (optionally quoted) and its assignment operator are kept; the
+# value -- a double-quoted string, a single-quoted string (both may hold
+# spaces) or an unquoted run up to a separator -- is replaced.
+_SENSITIVE_ASSIGNMENT_PATTERN: Pattern = re.compile(
+    r'(?P<prefix>(?P<quote>["\']?)(?:' + '|'.join(_SENSITIVE_NAMES) + r')(?P=quote)\s*[:=]\s*)'
+    r'(?P<value>"[^"]*"|\'[^\']*\'|[^\s,}&"\']+)',
+    re.IGNORECASE
+)
+
+
+def _redact_assignment(match: Any) -> str:
+    """
+        Build the replacement of one ``name=value`` match: the name and
+        operator as they were, the value replaced in the same quoting.
+        
+        :param match: The regular expression match.
+        
+        :returns: The replacement text.
+    """
+    value = match.group('value')
+    if value.startswith('"'):
+        redacted = '"[REDACTED]"'
+    elif value.startswith("'"):
+        redacted = "'[REDACTED]'"
+    else:
+        redacted = '[REDACTED]'
+    rtnval = match.group('prefix') + redacted
+    return rtnval
 
 
 def sanitize_credentials(text: str) -> str:
@@ -249,7 +259,9 @@ def sanitize_credentials(text: str) -> str:
         
         This function scans the input text for patterns that may contain
         sensitive authentication data (passwords, tokens, API keys, etc.)
-        and replaces them with redacted placeholders.
+        and replaces them with redacted placeholders. Values in JSON form
+        (``"password": "hunter2"``) and quoted values with spaces
+        (``password="correct horse battery"``) are removed whole.
         
         :param text: The text to sanitize.
         
@@ -262,12 +274,64 @@ def sanitize_credentials(text: str) -> str:
     for pattern, replacement in _SENSITIVE_PATTERNS:
         result = pattern.sub(replacement, result)
     
+    result = _SENSITIVE_ASSIGNMENT_PATTERN.sub(_redact_assignment, result)
+    
     return result
+
+
+def _redact_all_values(value: Any) -> Any:
+    """
+        Redact every leaf of a value held under a sensitive key, keeping
+        the shape of dicts and lists.
+        
+        :param value: The value.
+        
+        :returns: The value with every leaf replaced by ``[REDACTED]``.
+    """
+    if isinstance(value, dict):
+        rtnval = {}
+        for key, member in value.items():
+            rtnval[key] = _redact_all_values(member)
+        return rtnval
+    
+    if isinstance(value, (list, tuple)):
+        rtnval = [_redact_all_values(member) for member in value]
+        return rtnval
+    
+    return '[REDACTED]'
+
+
+def _sanitize_value(value: Any, sensitive_keys: Optional[Set[str]]) -> Any:
+    """
+        Sanitize a value found under a key that is not sensitive.
+        
+        :param value: The value.
+        :param sensitive_keys: Additional keys to treat as sensitive.
+        
+        :returns: The sanitized value.
+    """
+    if isinstance(value, dict):
+        rtnval = sanitize_dict(value, sensitive_keys)
+        return rtnval
+    
+    if isinstance(value, (list, tuple)):
+        rtnval = [_sanitize_value(member, sensitive_keys) for member in value]
+        return rtnval
+    
+    if isinstance(value, str):
+        rtnval = sanitize_credentials(value)
+        return rtnval
+    
+    return value
 
 
 def sanitize_dict(data: Dict[str, Any], sensitive_keys: Optional[Set[str]] = None) -> Dict[str, Any]:
     """
         Sanitize a dictionary by redacting values of sensitive keys.
+        
+        The value of a sensitive key is redacted whatever its type; a dict
+        or list held there keeps its shape with every leaf redacted. Dicts
+        and lists under other keys are sanitized recursively.
         
         :param data: The dictionary to sanitize.
         :param sensitive_keys: Additional keys to treat as sensitive.
@@ -287,17 +351,11 @@ def sanitize_dict(data: Dict[str, Any], sensitive_keys: Optional[Set[str]] = Non
     
     result = {}
     for key, value in data.items():
-        key_lower = key.lower().replace('-', '_')
-        if isinstance(value, dict):
-            # Always recurse into nested dicts
-            result[key] = sanitize_dict(value, sensitive_keys)
-        elif key_lower in all_sensitive_keys:
-            # Only redact non-dict values for sensitive keys
-            result[key] = '[REDACTED]'
-        elif isinstance(value, str):
-            result[key] = sanitize_credentials(value)
+        key_lower = str(key).lower().replace('-', '_')
+        if key_lower in all_sensitive_keys:
+            result[key] = _redact_all_values(value)
         else:
-            result[key] = value
+            result[key] = _sanitize_value(value, sensitive_keys)
     
     return result
 
@@ -344,10 +402,16 @@ class RateLimitConfig:
         :param max_attempts: Maximum number of attempts allowed in the window.
         :param window_seconds: Time window in seconds for counting attempts.
         :param lockout_seconds: Duration of lockout after exceeding limit.
+        :param max_entries: Most keys whose state is kept at a time. Keys are
+                            often chosen by the client, so the state is
+                            bounded: expired state is swept, and when the
+                            bound is still reached the least recently
+                            updated key is dropped.
     """
     max_attempts: int = 5
     window_seconds: int = 60
     lockout_seconds: int = 300
+    max_entries: int = 10000
 
 
 @dataclass
@@ -386,7 +450,9 @@ class RateLimiter:
             :param config: Rate limit configuration. Uses defaults if None.
         """
         self._config = config or RateLimitConfig()
-        self._entries: Dict[str, RateLimitEntry] = defaultdict(RateLimitEntry)
+        # Only keys with recorded failures have an entry; lookups never
+        # create one, and the map is bounded (config.max_entries).
+        self._entries: Dict[str, RateLimitEntry] = OrderedDict()
         self._lock = Lock()
     
     @property
@@ -407,7 +473,10 @@ class RateLimiter:
             :returns: True if the attempt is allowed, False otherwise.
         """
         with self._lock:
-            entry = self._entries[key]
+            entry = self._entries.get(key)
+            if entry is None:
+                return self._config.max_attempts > 0
+            
             now = time.time()
             
             # Check if currently locked out
@@ -423,6 +492,9 @@ class RateLimiter:
             window_start = now - self._config.window_seconds
             entry.attempts = [t for t in entry.attempts if t > window_start]
             
+            if len(entry.attempts) == 0 and entry.locked_until is None:
+                del self._entries[key]
+            
             # Check if under the limit
             return len(entry.attempts) < self._config.max_attempts
     
@@ -434,14 +506,20 @@ class RateLimiter:
             :param success: Whether the attempt was successful.
         """
         with self._lock:
-            entry = self._entries[key]
             now = time.time()
             
             if success:
                 # Successful attempt resets the counter
-                entry.attempts = []
-                entry.locked_until = None
+                self._entries.pop(key, None)
             else:
+                entry = self._entries.get(key)
+                if entry is None:
+                    self._make_room(now)
+                    entry = RateLimitEntry()
+                    self._entries[key] = entry
+                else:
+                    self._entries.move_to_end(key)
+                
                 # Record failed attempt
                 entry.attempts.append(now)
                 
@@ -462,7 +540,10 @@ class RateLimiter:
             :returns: Number of remaining attempts, or 0 if locked out.
         """
         with self._lock:
-            entry = self._entries[key]
+            entry = self._entries.get(key)
+            if entry is None:
+                return self._config.max_attempts
+            
             now = time.time()
             
             # Check if locked out
@@ -484,7 +565,10 @@ class RateLimiter:
             :returns: Seconds until retry is allowed, or None if not locked.
         """
         with self._lock:
-            entry = self._entries[key]
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            
             now = time.time()
             
             if entry.locked_until is not None and now < entry.locked_until:
@@ -508,6 +592,36 @@ class RateLimiter:
         """
         with self._lock:
             self._entries.clear()
+    
+    def _make_room(self, now: float) -> None:
+        """
+            Make room for one more entry: drop expired state, then, if the
+            bound is still reached, the least recently updated entries.
+            Called with the lock held.
+            
+            :param now: The current time.
+        """
+        if len(self._entries) < self._config.max_entries:
+            return
+        
+        window_start = now - self._config.window_seconds
+        expired_keys = []
+        for entry_key, entry in self._entries.items():
+            is_locked = entry.locked_until is not None and now < entry.locked_until
+            has_recent = False
+            for attempt_time in entry.attempts:
+                if attempt_time > window_start:
+                    has_recent = True
+                    break
+            if is_locked is False and has_recent is False:
+                expired_keys.append(entry_key)
+        for entry_key in expired_keys:
+            del self._entries[entry_key]
+        
+        while len(self._entries) >= max(1, self._config.max_entries):
+            self._entries.popitem(last=False)
+        
+        return
 
 
 # =============================================================================
@@ -522,10 +636,16 @@ class LockoutConfig:
         :param max_failures: Maximum failures before lockout.
         :param lockout_duration_seconds: Duration of lockout in seconds.
         :param reset_after_seconds: Reset failure count after this many seconds of no failures.
+        :param max_entries: Most accounts whose state is kept at a time.
+                            Account names are chosen by the client, so the
+                            state is bounded: expired state is swept, and
+                            when the bound is still reached the least
+                            recently updated unlocked account is dropped.
     """
     max_failures: int = 5
     lockout_duration_seconds: int = 900  # 15 minutes
     reset_after_seconds: int = 3600  # 1 hour
+    max_entries: int = 10000
 
 
 @dataclass
@@ -565,7 +685,9 @@ class AccountLockoutPolicy:
             :param config: Lockout configuration. Uses defaults if None.
         """
         self._config = config or LockoutConfig()
-        self._entries: Dict[str, AccountLockoutEntry] = defaultdict(AccountLockoutEntry)
+        # Only accounts with recorded failures have an entry, and the map
+        # is bounded (config.max_entries).
+        self._entries: Dict[str, AccountLockoutEntry] = OrderedDict()
         self._lock = Lock()
     
     @property
@@ -613,8 +735,14 @@ class AccountLockoutPolicy:
             :returns: True if the account is now locked, False otherwise.
         """
         with self._lock:
-            entry = self._entries[account_id]
             now = time.time()
+            entry = self._entries.get(account_id)
+            if entry is None:
+                self._make_room(now)
+                entry = AccountLockoutEntry()
+                self._entries[account_id] = entry
+            else:
+                self._entries.move_to_end(account_id)
             
             # Check if we should reset the failure count
             if entry.last_failure is not None:
@@ -639,11 +767,7 @@ class AccountLockoutPolicy:
             :param account_id: The account identifier.
         """
         with self._lock:
-            if account_id in self._entries:
-                entry = self._entries[account_id]
-                entry.failure_count = 0
-                entry.last_failure = None
-                entry.locked_until = None
+            self._entries.pop(account_id, None)
     
     def get_failure_count(self, account_id: str) -> int:
         """
@@ -696,6 +820,45 @@ class AccountLockoutPolicy:
         """
         with self._lock:
             self._entries.clear()
+    
+    def _make_room(self, now: float) -> None:
+        """
+            Make room for one more entry: drop the state of accounts that
+            are not locked and whose failures are older than
+            ``reset_after_seconds``, then, if the bound is still reached, the
+            least recently updated unlocked accounts (locked accounts last).
+            Called with the lock held.
+            
+            :param now: The current time.
+        """
+        if len(self._entries) < self._config.max_entries:
+            return
+        
+        expired_ids = []
+        for entry_id, entry in self._entries.items():
+            is_locked = entry.locked_until is not None and now < entry.locked_until
+            is_stale = entry.last_failure is None or now - entry.last_failure > self._config.reset_after_seconds
+            if is_locked is False and is_stale is True:
+                expired_ids.append(entry_id)
+        for entry_id in expired_ids:
+            del self._entries[entry_id]
+        
+        limit = max(1, self._config.max_entries)
+        if len(self._entries) >= limit:
+            unlocked_ids = []
+            for entry_id, entry in self._entries.items():
+                is_locked = entry.locked_until is not None and now < entry.locked_until
+                if is_locked is False:
+                    unlocked_ids.append(entry_id)
+            for entry_id in unlocked_ids:
+                if len(self._entries) < limit:
+                    break
+                del self._entries[entry_id]
+        
+        while len(self._entries) >= limit:
+            self._entries.popitem(last=False)
+        
+        return
 
 
 # =============================================================================
