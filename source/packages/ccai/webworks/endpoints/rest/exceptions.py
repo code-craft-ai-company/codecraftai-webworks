@@ -13,7 +13,7 @@ __credits__ = []
 from typing import List, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ccai.webworks.endpoints.rest.models import FieldError
+    from ccai.webworks.endpoints.rest.models import BulkOperationResult, FieldError
 
 
 class HTTPException(Exception):
@@ -123,4 +123,46 @@ class ValidationError(Exception):
         """
         self.message = message
         self.field_errors = field_errors if field_errors is not None else []
+        super().__init__(message)
+
+
+class BulkOperationError(Exception):
+    """
+        Exception raised when a bulk operation fails in atomic mode.
+
+        This exception is raised when atomic_bulk=True and an item in
+        the bulk operation fails. Processing stopped at that item. The
+        result holds the items applied before it (``succeeded``) and the
+        failed item (``failed``); ``rolled_back`` tells whether the
+        applied items were already undone through the ``rollback``
+        callable, or whether the caller must undo them.
+
+        A BulkOperationError that a handler lets propagate is answered
+        with 422 Unprocessable Content: the REST error body carries the
+        per-item result and the ``rolled_back`` flag under ``details``
+        (see :class:`ccai.webworks.endpoints.rest.errors.BulkOperationErrorMapping`).
+
+        It is defined here, with the other exceptions the REST error
+        handler maps, so the handler can map it without importing the
+        collection endpoint; it is still importable from
+        :mod:`ccai.webworks.endpoints.rest.collectionendpoint`.
+
+        Attributes:
+            message: Human-readable description of the failure.
+            result: BulkOperationResult containing succeeded and failed items.
+            rolled_back: True when the succeeded items have been rolled back.
+    """
+
+    def __init__(self, message: str, result: "BulkOperationResult", rolled_back: bool = False):
+        """
+            Initialize a BulkOperationError.
+
+            Args:
+                message: Human-readable description of the failure.
+                result: BulkOperationResult containing succeeded and failed items.
+                rolled_back: True when the succeeded items have been rolled back.
+        """
+        self.message = message
+        self.result = result
+        self.rolled_back = rolled_back
         super().__init__(message)

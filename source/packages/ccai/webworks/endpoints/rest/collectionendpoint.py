@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 from ccai.webworks.endpoints.descriptor import EndpointDescriptor
 from ccai.webworks.endpoints.rest.errors import HTTP_STATUS_ERROR_CODES, get_http_exception_status
-from ccai.webworks.endpoints.rest.exceptions import ValidationError
+from ccai.webworks.endpoints.rest.exceptions import BulkOperationError, ValidationError
 from ccai.webworks.endpoints.rest.middleware import RESTMiddleware
 from ccai.webworks.endpoints.rest.resourceendpoint import ResourceEndpoint
 from ccai.webworks.endpoints.rest.models import (
@@ -370,7 +370,9 @@ class CollectionEndpoint(ResourceEndpoint):
                 BulkOperationError: In atomic mode, when an item fails. Its
                     ``result`` holds the results of the items applied before
                     the failure and the failed item; its ``rolled_back`` is
-                    True when ``rollback`` undid them.
+                    True when ``rollback`` undid them. A bulk handler that
+                    lets it propagate answers 422 with both in the error
+                    body's ``details``.
         """
         if atomic is None:
             atomic = cls.atomic_bulk
@@ -726,39 +728,9 @@ class CollectionEndpoint(ResourceEndpoint):
         return routes
 
 
-class BulkOperationError(Exception):
-    """
-        Exception raised when a bulk operation fails in atomic mode.
-        
-        This exception is raised when atomic_bulk=True and an item in
-        the bulk operation fails. Processing stopped at that item. The
-        result holds the items applied before it (``succeeded``) and the
-        failed item (``failed``); ``rolled_back`` tells whether the
-        applied items were already undone through the ``rollback``
-        callable, or whether the caller must undo them.
-        
-        Attributes:
-            message: Human-readable description of the failure.
-            result: BulkOperationResult containing succeeded and failed items.
-            rolled_back: True when the succeeded items have been rolled back.
-    """
-    
-    def __init__(self, message: str, result: BulkOperationResult, rolled_back: bool = False):
-        """
-            Initialize a BulkOperationError.
-            
-            Args:
-                message: Human-readable description of the failure.
-                result: BulkOperationResult containing succeeded and failed items.
-                rolled_back: True when the succeeded items have been rolled back.
-        """
-        self.message = message
-        self.result = result
-        self.rolled_back = rolled_back
-        super().__init__(message)
-
-
-# Export the classes
+# Export the classes. BulkOperationError is defined in the exceptions
+# module, where the REST error handler maps it to 422, and re-exported
+# here, where it has always been imported from.
 __all__ = [
     "BulkOperationError",
     "CollectionEndpoint",

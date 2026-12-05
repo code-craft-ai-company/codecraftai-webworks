@@ -13,6 +13,7 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
+import json
 import random
 import string
 from typing import Dict, Type
@@ -856,3 +857,60 @@ def test_key_error_message_uses_the_template_and_the_plain_key():
 
     if rest_error.message != "Resource not found: user_42":
         raise AssertionError(f"Expected 'Resource not found: user_42', got {rest_error.message!r}")
+
+
+# =============================================================================
+# Unit Tests: BulkOperationError maps to 422 with the per-item result (D34)
+# =============================================================================
+
+from ccai.webworks.endpoints.rest.exceptions import BulkOperationError
+from ccai.webworks.endpoints.rest.models import BulkItemError, BulkOperationResult, RESTError
+
+
+def test_error_handler_maps_bulk_operation_error_to_422_by_default():
+    """D34: ErrorHandler maps BulkOperationError to 422 with the result and rolled_back in details."""
+    result = BulkOperationResult(
+        succeeded=[{"id": 1}],
+        failed=[BulkItemError(index=1, item={"name": "b"}, error=RESTError(error="operation_failed", message="Item could not be processed"))],
+    )
+    exception = BulkOperationError(message="Bulk operation failed: item 1 failed", result=result, rolled_back=True)
+
+    rest_error, status_code = ErrorHandler().handle(exception)
+
+    if status_code != 422:
+        raise AssertionError(f"Expected 422, got {status_code}")
+    if rest_error.error != "bulk_operation_failed":
+        raise AssertionError(f"Expected 'bulk_operation_failed', got {rest_error.error!r}")
+    if rest_error.message != "Bulk operation failed: item 1 failed":
+        raise AssertionError(f"Expected the exception message, got {rest_error.message!r}")
+
+    expected_details = {
+        "result": {
+            "succeeded": [{"id": 1}],
+            "failed": [{"index": 1, "item": {"name": "b"}, "error": {"error": "operation_failed", "message": "Item could not be processed"}}],
+            "success_count": 1,
+            "failure_count": 1,
+            "all_succeeded": False,
+        },
+        "rolled_back": True,
+    }
+    if rest_error.details != expected_details:
+        raise AssertionError(f"Expected details {expected_details}, got {rest_error.details}")
+
+
+def test_error_handler_bulk_operation_error_details_are_json():
+    """D34: the details of a mapped BulkOperationError are plain JSON, exceptions rendered as message strings."""
+    result = BulkOperationResult(
+        succeeded=[("tuple", 1)],
+        failed=[BulkItemError(index=0, item={"name": "a"}, error=ValidationError(message="name is taken"))],
+    )
+    exception = BulkOperationError(message="Bulk operation failed: item 0 failed", result=result)
+
+    rest_error, status_code = ErrorHandler(debug=True).handle(exception)
+
+    if json.loads(json.dumps(rest_error.to_dict())) != rest_error.to_dict():
+        raise AssertionError(f"Details are not plain JSON: {rest_error.details!r}")
+    if rest_error.details["result"]["failed"][0]["error"] != "name is taken":
+        raise AssertionError(f"Expected the ValidationError as its message, got {rest_error.details!r}")
+    if rest_error.details["rolled_back"] is not False:
+        raise AssertionError(f"Expected rolled_back False by default, got {rest_error.details!r}")
