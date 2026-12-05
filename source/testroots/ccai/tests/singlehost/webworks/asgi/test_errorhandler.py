@@ -1613,3 +1613,90 @@ def test_property_12_error_response_is_valid_json():
                 raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# Exceptions of other libraries with a status_code (MYT-673)
+# =============================================================================
+
+class UpstreamAPIError(Exception):
+    """
+        Shaped like the error classes of HTTP client SDKs: a status_code and a
+        message that is not meant for the client.
+    """
+
+    def __init__(self):
+        super().__init__("upstream call failed")
+        self.status_code = 401
+        self.message = "Invalid API key sk-live-1234 for org acme-internal"
+        return
+
+
+class _RecordingLogHandler(logging.Handler):
+    """
+        Collects the records of a logger.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: List[logging.LogRecord] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        return
+
+
+def test_third_party_exception_with_status_code_is_a_logged_500():
+    """
+        An exception that is not one of the framework's HTTP exceptions is an
+        unhandled error, even with a status_code attribute: it is logged and
+        answered 500, without its message.
+    """
+    logger = logging.getLogger("ccai.tests.errorhandler.myt673")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    recorder = _RecordingLogHandler()
+    logger.addHandler(recorder)
+
+    handler = ErrorHandler(debug=False, logger=logger)
+    send, messages = create_send_callable()
+
+    scope = {"type": "http", "method": "GET", "path": "/proxy", "headers": []}
+    try:
+        asyncio.get_event_loop().run_until_complete(handler.handle_http_error(UpstreamAPIError(), send, scope))
+    finally:
+        logger.removeHandler(recorder)
+
+    status = messages[0].get("status")
+    body = b"".join(message.get("body", b"") for message in messages[1:])
+
+    if status != 500 or b"sk-live-1234" in body:
+        errmsg = f"Expected a 500 without the upstream message, got {status} {body[:120]!r}"
+        raise AssertionError(errmsg)
+
+    if not any(record.levelno >= logging.ERROR for record in recorder.records):
+        errmsg = "Expected the exception logged at ERROR"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_framework_http_exceptions_keep_their_status():
+    """
+        The HTTP exceptions of the ASGI and routing layers keep their status.
+    """
+    from ccai.webworks.routing.exceptions import NotFound
+
+    handler = ErrorHandler(debug=False)
+    statuses = []
+    for exc in (HTTPException(403, "Forbidden"), NotFound(), RequestEntityTooLarge(10, 20)):
+        send, messages = create_send_callable()
+        asyncio.get_event_loop().run_until_complete(handler.handle_http_error(exc, send, {"type": "http", "method": "GET", "path": "/", "headers": []}))
+        statuses.append(messages[0].get("status"))
+
+    if statuses != [403, 404, 413]:
+        errmsg = f"Expected [403, 404, 413], got {statuses}"
+        raise AssertionError(errmsg)
+
+    return

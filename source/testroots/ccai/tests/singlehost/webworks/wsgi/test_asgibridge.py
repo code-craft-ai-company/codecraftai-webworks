@@ -10,6 +10,7 @@
 """
 
 import io
+import logging
 import os
 import threading
 import time
@@ -1000,3 +1001,85 @@ def test_concurrent_requests_share_one_loop():
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()
+
+
+# =============================================================================
+# A failed startup in a worker (MYT-539, D12)
+# =============================================================================
+
+class _ErrorRecords(logging.Handler):
+    """
+        Collects the error records of a logger.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.records: List[logging.LogRecord] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        return
+
+
+def test_worker_start_logs_that_a_failed_startup_leaves_the_worker_answering_503():
+    """
+        A worker whose application failed its lifespan startup keeps serving 503
+        (by design); on_worker_start says so in an error record.
+    """
+    bridge_logger = logging.getLogger("ccai.webworks.wsgi.asgibridge")
+    recorder = _ErrorRecords()
+    bridge_logger.addHandler(recorder)
+
+    class FakeWorker:
+        worker_id = 7
+
+    bridge = ASGIBridge(asgi_app=LifespanApp(fail_startup=True))
+    try:
+        bridge.on_worker_start(FakeWorker())
+        status_recorder, _ = serve(bridge, make_environ())
+    finally:
+        bridge.shutdown()
+        bridge_logger.removeHandler(recorder)
+
+    messages = [record.getMessage() for record in recorder.records]
+    worker_lines = [message for message in messages if "Worker 7" in message and "503" in message]
+
+    if len(worker_lines) != 1 or "no database" not in worker_lines[0]:
+        errmsg = f"Expected one error record that the worker answers 503, got {messages}"
+        raise AssertionError(errmsg)
+
+    if status_recorder.status is None or not status_recorder.status.startswith("503"):
+        errmsg = f"Expected the worker to keep answering 503, got {status_recorder.status}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+# =============================================================================
+# Route recorder (MYT-019)
+# =============================================================================
+
+def test_route_recorder_of_the_environ_is_passed_on_in_the_scope():
+    """
+        The route recorder a server layer put into the environ reaches the
+        application's scope as the same dict.
+    """
+    from ccai.webworks.routing.routerecorder import ROUTE_RECORDER_KEY, create_route_recorder
+
+    app = LifespanApp()
+    bridge = ASGIBridge(asgi_app=app)
+    route_recorder = create_route_recorder()
+    environ = make_environ()
+    environ[ROUTE_RECORDER_KEY] = route_recorder
+
+    try:
+        serve(bridge, environ)
+    finally:
+        bridge.shutdown()
+
+    if len(app.scopes) != 1 or app.scopes[0].get(ROUTE_RECORDER_KEY) is not route_recorder:
+        errmsg = "Expected the scope to carry the route recorder of the environ"
+        raise AssertionError(errmsg)
+
+    return

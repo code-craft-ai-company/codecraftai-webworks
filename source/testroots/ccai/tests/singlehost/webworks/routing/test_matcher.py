@@ -959,3 +959,60 @@ def test_property_non_matching_path_returns_none():
 
     return
 
+
+
+# =============================================================================
+# Anchoring of parameter segments (MYT-841, MYT-291)
+# =============================================================================
+
+def test_matcher_int_segment_does_not_match_trailing_newline():
+    """
+        Test that '/admin/12\\n' does not match an int route ('$' alone matches
+        before a final newline).
+    """
+    result = Matcher("/admin/{id:int}").match("/admin/12\n")
+    
+    if result is not None:
+        errmsg = f"Expected no match for '/admin/12\\n', got {result!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_matcher_int_segment_does_not_match_non_ascii_digits():
+    """
+        Test that Arabic-Indic digits do not match an int route.
+    """
+    result = Matcher("/admin/{id:int}").match("/admin/\u0661\u0662")
+    
+    if result is not None:
+        errmsg = f"Expected no match for Arabic-Indic digits, got {result!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_matcher_static_segment_does_not_match_trailing_newline():
+    """
+        Test that a static segment matches its text exactly.
+    """
+    result = Matcher("/admin/users").match("/admin/users\n")
+    
+    if result is not None:
+        errmsg = f"Expected no match for '/admin/users\\n', got {result!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_matcher_path_segment_does_not_yield_an_absolute_path():
+    """
+        Test that '/files//etc/passwd' does not give the path parameter '/etc/passwd'.
+    """
+    result = Matcher("/files/{p:path}").match("/files//etc/passwd")
+    
+    if result is not None and str(result.get("p", "")).startswith("/"):
+        errmsg = f"Expected no absolute path from the path converter, got {result!r}"
+        raise AssertionError(errmsg)
+    
+    return

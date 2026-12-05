@@ -321,12 +321,16 @@ class ConfigWatcher:
         
         for path in paths_to_check:
             if not path.exists():
-                # File was deleted - check if we had it before
+                # File was deleted - check if we had it before. The
+                # callback runs outside the lock: it may use the watcher.
+                was_known = False
                 with self._lock:
                     if path in self._file_mtimes:
                         del self._file_mtimes[path]
-                        # Trigger change callback for deleted file
-                        self._trigger_change(path)
+                        was_known = True
+                if was_known is True:
+                    # Trigger change callback for deleted file
+                    self._trigger_change(path)
                 continue
             
             if path.is_dir():
@@ -369,17 +373,23 @@ class ConfigWatcher:
             # File may have been deleted
             return
         
+        # The bookkeeping is done under the lock; the callback runs
+        # outside it, so it may use the watcher (watched_paths, watch()).
+        changed = False
         with self._lock:
             previous_mtime = self._file_mtimes.get(path)
             
             if previous_mtime is None:
                 # New file - store mtime and trigger change
                 self._file_mtimes[path] = current_mtime
-                self._trigger_change(path)
+                changed = True
             elif current_mtime != previous_mtime:
                 # File was modified
                 self._file_mtimes[path] = current_mtime
-                self._trigger_change(path)
+                changed = True
+        
+        if changed is True:
+            self._trigger_change(path)
     
     def _check_directory(self, directory: Path) -> None:
         """

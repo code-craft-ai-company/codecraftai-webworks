@@ -854,3 +854,66 @@ def test_blueprint_subclass_starts_with_copy_of_client_registry():
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()
+
+
+# =============================================================================
+# CORS credentials and Vary (MYT-831)
+# =============================================================================
+
+def test_wildcard_origin_is_not_combined_with_credentials():
+    """
+        MYT-831: cors_origins=['*'] answers '*' without
+        Access-Control-Allow-Credentials.
+    """
+    from ccai.webworks.authentication.blueprints.security import SecurityBlueprint
+
+    class FreshCors(SecurityBlueprint):
+        pass
+
+    FreshCors.cors_origins = ["*"]
+    headers = FreshCors.get_cors_headers("https://spa.example")
+
+    if headers.get(FreshCors.CORS_ALLOW_ORIGIN_HEADER) != "*":
+        raise AssertionError("Expected '*' for a wildcard configuration, got {!r}".format(headers))
+
+    if FreshCors.CORS_ALLOW_CREDENTIALS_HEADER in headers:
+        raise AssertionError("Wildcard origin sent with Allow-Credentials: {!r}".format(headers))
+
+    return
+
+
+def test_reflected_origin_sends_vary_origin():
+    """
+        MYT-831: a reflected listed origin carries 'Vary: Origin' and
+        allows credentials.
+    """
+    from ccai.webworks.authentication.blueprints.security import SecurityBlueprint
+
+    class FreshCors(SecurityBlueprint):
+        pass
+
+    FreshCors.cors_origins = ["https://spa.example"]
+    headers = FreshCors.get_cors_headers("https://spa.example")
+
+    if headers.get("Vary") != "Origin":
+        raise AssertionError("Reflected origin without Vary: Origin: {!r}".format(headers))
+
+    if headers.get(FreshCors.CORS_ALLOW_CREDENTIALS_HEADER) != "true":
+        raise AssertionError("Expected credentials allowed for a listed origin: {!r}".format(headers))
+
+    return
+
+
+def test_vary_header_is_merged_into_existing_vary():
+    """
+        MYT-831: adding Vary: Origin keeps a Vary the response already has.
+    """
+    from ccai.webworks.authentication.blueprints.security import SecurityBlueprint
+
+    response = {"status": 200, "headers": {"Vary": "Accept-Encoding"}}
+    SecurityBlueprint._add_response_headers(response, {"Vary": "Origin"})
+
+    if response["headers"].get("Vary") != "Accept-Encoding, Origin":
+        raise AssertionError("Unexpected Vary header: {!r}".format(response["headers"]))
+
+    return

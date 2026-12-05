@@ -970,3 +970,49 @@ def test_property_keep_alive_timeout_expiry():
     
     return
 
+
+
+# =============================================================================
+# Connection header options (MYT-842)
+# =============================================================================
+
+def test_should_keep_alive_closes_for_close_in_an_option_list():
+    """
+        Test that 'Connection: close, TE' closes the connection.
+    """
+    manager = ConnectionManager(ServerConfig())
+    keep_alive = manager.should_keep_alive("HTTP/1.1", {"Connection": "close, TE"})
+    
+    if keep_alive is not False:
+        errmsg = "Expected 'Connection: close, TE' to close the connection"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_should_keep_alive_closes_for_repeated_connection_header_with_close():
+    """
+        Test that 'Connection: keep-alive' and 'Connection: close' (joined by the parser) close the connection.
+    """
+    manager = ConnectionManager(ServerConfig())
+    keep_alive = manager.should_keep_alive("HTTP/1.1", {"Connection": "keep-alive, close"})
+    
+    if keep_alive is not False:
+        errmsg = "Expected 'keep-alive, close' to close the connection"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_should_keep_alive_keeps_http10_with_keep_alive_in_an_option_list():
+    """
+        Test that HTTP/1.0 'Connection: keep-alive, Upgrade' keeps the connection.
+    """
+    manager = ConnectionManager(ServerConfig())
+    keep_alive = manager.should_keep_alive("HTTP/1.0", {"Connection": "keep-alive, Upgrade"})
+    
+    if keep_alive is not True:
+        errmsg = "Expected HTTP/1.0 'Connection: keep-alive, Upgrade' to keep the connection"
+        raise AssertionError(errmsg)
+    
+    return

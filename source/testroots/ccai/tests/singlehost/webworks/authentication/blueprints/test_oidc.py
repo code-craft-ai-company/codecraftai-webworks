@@ -68,7 +68,7 @@ def _decode_id_token(blueprint, id_token):
 
 
 def _create_fresh_blueprint(
-    jwt_secret="test-oidc-secret",
+    jwt_secret="test-oidc-secret-padded-to-the-hs256-minimum",
     issuer=None,
     jwks=None,
     supported_scopes=None,

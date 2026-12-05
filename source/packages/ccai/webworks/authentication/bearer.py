@@ -23,11 +23,14 @@ import inspect
 import json
 import logging
 import math
+import re
 import secrets
 import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
+
+from ccai.errors.exceptions import ConfigurationError
 
 from ccai.webworks.authentication.core import (
     AuthenticationContext,
@@ -224,6 +227,42 @@ class InMemoryTokenRevocationList:
 _default_revocation_list = InMemoryTokenRevocationList()
 
 
+#: Shortest shared JWT signing secret accepted, in bytes. RFC 7518
+#: section 3.2 requires an HMAC key at least as long as the hash output;
+#: 32 bytes is that length for HS256. A shorter secret can be found by
+#: brute force from a single captured token.
+MIN_JWT_SECRET_BYTES: int = 32
+
+
+def check_jwt_secret_strength(secret: Any, owner: str) -> None:
+    """
+        Refuse a JWT signing secret that is too short to be safe.
+
+        :param secret: The configured secret (str or bytes).
+        :param owner: Name of the setting or class that holds the secret,
+                      used in the error message.
+
+        :raises ConfigurationError: If the secret is not a str or bytes
+                                    value of at least
+                                    :data:`MIN_JWT_SECRET_BYTES` bytes.
+    """
+    if isinstance(secret, str):
+        secret_length = len(secret.encode("utf-8"))
+    elif isinstance(secret, (bytes, bytearray)):
+        secret_length = len(secret)
+    else:
+        secret_length = 0
+
+    if secret_length < MIN_JWT_SECRET_BYTES:
+        errmsg = (
+            "{}: the JWT secret must be at least {} bytes long (got {}); tokens signed "
+            "with a shorter or empty secret can be forged."
+        ).format(owner, MIN_JWT_SECRET_BYTES, secret_length)
+        raise ConfigurationError(errmsg)
+
+    return
+
+
 def get_default_revocation_list() -> InMemoryTokenRevocationList:
     """
         Get the process-wide revocation list.
@@ -243,8 +282,10 @@ def get_token_revocation_id(token: str, claims: Optional[Dict[str, Any]] = None)
         Get the identifier under which a token is revoked.
         
         The ``jti`` claim is used when the token carries one. Tokens
-        without it are identified by the SHA-256 digest of the token
-        string, so any token can be revoked.
+        without it are identified by the SHA-256 digest of the signed
+        part of the token (``header.payload`` for a JWT, the whole string
+        for an opaque token), so any token can be revoked and a revoked
+        JWT cannot be brought back by spelling its signature differently.
         
         :param token: The encoded token string.
         :param claims: The decoded claims, when available.
@@ -256,7 +297,12 @@ def get_token_revocation_id(token: str, claims: Optional[Dict[str, Any]] = None)
         if isinstance(token_id, str) and len(token_id) > 0:
             return token_id
     
-    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    signed_part = token
+    token_parts = token.split(".")
+    if len(token_parts) == 3:
+        signed_part = "{}.{}".format(token_parts[0], token_parts[1])
+    
+    digest = hashlib.sha256(signed_part.encode("utf-8")).hexdigest()
     rtnval = "sha256:{}".format(digest)
     return rtnval
 
@@ -306,6 +352,10 @@ class JWTDecodeError(JWTError):
     pass
 
 
+#: Unpadded Base64URL alphabet (RFC 4648 section 5) used by JWS segments.
+_BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]*")
+
+
 def _base64url_decode(data: str) -> bytes:
     """
         Decode a Base64URL-encoded string.
@@ -317,20 +367,32 @@ def _base64url_decode(data: str) -> bytes:
         
         :returns: The decoded bytes.
         
-        :raises JWTDecodeError: If decoding fails.
+        :raises JWTDecodeError: If decoding fails, or *data* is not the
+                                canonical unpadded Base64URL spelling of
+                                the bytes (RFC 7515 section 2). Lenient
+                                decoding would let one token be spelled
+                                several ways.
     """
+    if _BASE64URL_PATTERN.fullmatch(data) is None or len(data) % 4 == 1:
+        raise JWTDecodeError("Invalid Base64URL encoding: not unpadded base64url text")
+    
     # Add padding if necessary
+    padded = data
     padding = 4 - len(data) % 4
     if padding != 4:
-        data += '=' * padding
-    
-    # Replace URL-safe characters with standard Base64 characters
-    data = data.replace('-', '+').replace('_', '/')
+        padded += '=' * padding
     
     try:
-        return base64.b64decode(data)
+        decoded = base64.urlsafe_b64decode(padded)
     except Exception as exc:
         raise JWTDecodeError(f"Invalid Base64URL encoding: {exc}")
+    
+    # Unused low bits of the last character must be zero: re-encoding
+    # gives back the canonical spelling.
+    if _base64url_encode(decoded) != data:
+        raise JWTDecodeError("Invalid Base64URL encoding: non-canonical spelling")
+    
+    return decoded
 
 
 def _base64url_encode(data: bytes) -> str:
@@ -686,6 +748,8 @@ class BearerAuthenticator:
 
             :raises ValueError: When neither ``token_store`` nor
                                 ``jwt_secret`` is supplied.
+            :raises ConfigurationError: When ``jwt_secret`` is shorter than
+                                        :data:`MIN_JWT_SECRET_BYTES` bytes.
         """
         if token_store is None and jwt_secret is None:
             raise ValueError(
@@ -694,6 +758,8 @@ class BearerAuthenticator:
                 "with neither cannot validate any token and would "
                 "silently reject every Bearer request."
             )
+        if jwt_secret is not None:
+            check_jwt_secret_strength(jwt_secret, "BearerAuthenticator.jwt_secret")
         self._token_store = token_store
         self._jwt_secret = jwt_secret
         self._jwt_algorithms = jwt_algorithms or ["HS256"]
@@ -949,7 +1015,21 @@ class BearerAuthenticator:
         display_name = claims.get("name")
         roles = set(claims.get("roles", []))
         permissions = set(claims.get("permissions", []))
-        
+
+        # Granted scopes are permissions (what AccessPolicy.scopes is
+        # checked against), exactly as OAuth2Authenticator maps them.
+        # The bundled token endpoints put the grant in ``scope`` (RFC 8693
+        # section 4.2, space separated); some issuers use ``scp`` and a
+        # list. Scopes never become roles.
+        for scope_claim in ("scope", "scp"):
+            scope = claims.get(scope_claim)
+            if isinstance(scope, str):
+                permissions.update(scope.split())
+            elif isinstance(scope, (list, set, tuple, frozenset)):
+                for scope_item in scope:
+                    if isinstance(scope_item, str):
+                        permissions.add(scope_item)
+
         principal = Principal(
             identifier=identifier,
             display_name=display_name,

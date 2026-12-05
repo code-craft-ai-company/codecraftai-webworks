@@ -406,7 +406,8 @@ class AuditLogger:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
         request_id: Optional[str] = None,
-        correlation_id: Optional[str] = None
+        correlation_id: Optional[str] = None,
+        forwarded_for: Optional[str] = None
     ) -> None:
         """
             Log an authentication attempt.
@@ -419,6 +420,9 @@ class AuditLogger:
             :param user_agent: User agent string from the request.
             :param request_id: Unique identifier for the request.
             :param correlation_id: Correlation identifier for tracing.
+            :param forwarded_for: The request's X-Forwarded-For header, as
+                                  the client sent it (unverified); recorded
+                                  under ``extra["forwarded_for"]``.
         """
         outcome = "success" if success is True else "failure"
 
@@ -440,6 +444,9 @@ class AuditLogger:
             correlation_id=correlation_id,
             extra={"provider": provider}
         )
+
+        if forwarded_for is not None:
+            entry.extra["forwarded_for"] = forwarded_for
 
         self._dispatch(entry)
 

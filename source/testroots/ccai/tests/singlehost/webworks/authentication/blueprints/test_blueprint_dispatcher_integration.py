@@ -490,3 +490,58 @@ def test_oauth_kickoff_dispatch_disabled_endpoint_returns_real_404():
         raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# Security-blueprint marker (MYT-292)
+# =============================================================================
+
+
+def test_security_blueprint_descriptors_carry_the_marker():
+    """
+        MYT-292: every descriptor a security blueprint registers carries
+        extras['security_blueprint'] = True, the marker the dispatcher
+        requires before it turns a response dict into the response.
+    """
+    from ccai.webworks.routing.dispatcher import SECURITY_BLUEPRINT_EXTRA
+
+    for descriptor in _make_session_blueprint().register():
+        if descriptor.extras.get(SECURITY_BLUEPRINT_EXTRA) is not True:
+            errmsg = "Descriptor {} lacks the security blueprint marker".format(descriptor.path)
+            raise AssertionError(errmsg)
+
+    return
+
+
+def test_session_login_dict_response_reaches_the_client_through_dispatcher():
+    """
+        MYT-292: a real security endpoint (session login, which returns
+        a {status, body, content_type} dict) keeps its status and body
+        through Dispatcher.dispatch, also when the blueprint documents its
+        routes under another endpoint_type.
+    """
+
+    class OtherTypeSession(_make_session_blueprint()):
+        DEFAULT_ENDPOINT_TYPE = "custom"
+
+    dispatcher = _build_dispatcher_for_blueprint(OtherTypeSession)
+
+    request = Request(
+        method="POST",
+        path="/auth/session/login",
+        headers={"Content-Type": "application/json"},
+        body=b"{}",
+        scope={"client": ("203.0.113.9", 40000)},
+    )
+    response = dispatcher.dispatch(request)
+
+    if response.status_code != 401:
+        errmsg = "Expected the handler's 401, got {}: {!r}".format(response.status_code, response.body)
+        raise AssertionError(errmsg)
+
+    body = json.loads(response.body)
+    if "status" in body or "content_type" in body or body.get("error") != "invalid_request":
+        errmsg = "Expected the handler's error body, got the encoded dict {!r}".format(body)
+        raise AssertionError(errmsg)
+
+    return

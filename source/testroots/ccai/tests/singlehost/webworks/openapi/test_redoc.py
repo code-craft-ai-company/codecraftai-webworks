@@ -1019,3 +1019,21 @@ def test_redoc_instance_register_returns_the_instance_descriptors():
         raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# Escaping (MYT-677)
+# =============================================================================
+
+def test_redoc_title_is_escaped():
+    """
+        MYT-677: the API title is HTML-escaped in the ReDoc page.
+    """
+    hostile_title = 'Orders & "Billing" </title><script>alert(1)</script>'
+    blueprint = ReDocBlueprint(_create_mock_generator(title=hostile_title))
+    page = blueprint.serve_ui()[0]
+
+    if "<script>alert(1)</script>" in page:
+        raise AssertionError("Unescaped title in the ReDoc page")
+
+    return

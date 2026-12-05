@@ -1047,3 +1047,72 @@ def test_validate_completeness_accepts_endpoint_descriptors():
     assert raised is not None, "Expected SecurityCompletenessError for the unprotected endpoint"
     assert raised.unprotected_endpoints == ["/open"], f"Unexpected list {raised.unprotected_endpoints}"
     return
+
+
+# =============================================================================
+# Audit records the peer address (MYT-678)
+# =============================================================================
+
+class _RecordingAuditLogger:
+    """
+        Collects the keyword arguments of every audit call.
+    """
+
+    def __init__(self):
+        self.authentications = []
+        return
+
+    def log_authentication(self, **kwargs):
+        self.authentications.append(kwargs)
+        return
+
+    def log_authorization(self, **kwargs):
+        return
+
+    def log_violation(self, **kwargs):
+        return
+
+
+class _GuestAuthManager:
+
+    def authenticate(self, request):
+        return SecurityContext.guest()
+
+
+class _AllowAllEngine:
+
+    def evaluate(self, *args, **kwargs):
+        return AuthorizationResult(allowed=True, reason=None)
+
+
+def test_audit_ip_is_peer_address_not_x_forwarded_for():
+    """
+        MYT-678: the audit ip_address is the transport peer; the
+        client-supplied X-Forwarded-For is recorded apart.
+    """
+    audit = _RecordingAuditLogger()
+    middleware = SecurityMiddleware(
+        auth_manager=_GuestAuthManager(), authz_engine=_AllowAllEngine(), audit_logger=audit
+    )
+    request = {
+        "path": "/login",
+        "headers": {"x-forwarded-for": "10.0.0.5"},
+        "cookies": {},
+        "query_params": {},
+        "client": ("203.0.113.9", 51000),
+    }
+    middleware(request, lambda req: {"status_code": 200})
+
+    if len(audit.authentications) != 1:
+        raise AssertionError("Expected one authentication audit record")
+
+    record = audit.authentications[0]
+    if record.get("ip_address") != "203.0.113.9":
+        errmsg = "Audit ip_address is {!r}, expected the peer 203.0.113.9".format(record.get("ip_address"))
+        raise AssertionError(errmsg)
+
+    if record.get("forwarded_for") != "10.0.0.5":
+        errmsg = "Expected forwarded_for '10.0.0.5', got {!r}".format(record.get("forwarded_for"))
+        raise AssertionError(errmsg)
+
+    return

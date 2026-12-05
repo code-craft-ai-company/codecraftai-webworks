@@ -1911,3 +1911,95 @@ def test_worker_graceful_shutdown_serves_accepted_connection():
         raise AssertionError(errmsg)
     
     return
+
+
+# =============================================================================
+# Application errors that look like a lost client (MYT-540)
+# =============================================================================
+
+def create_raising_app(error: Exception) -> Callable:
+    """
+        Create a WSGI application that raises the given error.
+    """
+    def app(environ: Dict[str, Any], start_response: Callable) -> Iterable[bytes]:
+        raise error
+    
+    return app
+
+
+def test_worker_answers_500_for_application_timeout_error():
+    """
+        Test that a TimeoutError raised by the application (a database call) is an
+        application error answered with 500, not a lost client.
+    """
+    worker, listener, port, worker_thread = start_worker(create_raising_app(TimeoutError("upstream database timed out")))
+    
+    try:
+        data = raw_exchange(port, GET_CLOSE)
+    finally:
+        stop_worker(worker, listener, worker_thread)
+    
+    if not data.startswith(b"HTTP/1.1 500"):
+        errmsg = f"Expected a 500 response for an application TimeoutError, got {data[:60]!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_worker_answers_500_for_application_connection_reset_error():
+    """
+        Test that a ConnectionResetError raised by the application (a cache
+        connection) is an application error answered with 500, not a lost client.
+    """
+    worker, listener, port, worker_thread = start_worker(create_raising_app(ConnectionResetError("cache connection reset")))
+    
+    try:
+        data = raw_exchange(port, GET_CLOSE)
+    finally:
+        stop_worker(worker, listener, worker_thread)
+    
+    if not data.startswith(b"HTTP/1.1 500"):
+        errmsg = f"Expected a 500 response for an application ConnectionResetError, got {data[:60]!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+# =============================================================================
+# Expect: 100-continue (MYT-843)
+# =============================================================================
+
+def test_worker_sends_100_continue_before_the_client_sends_the_body():
+    """
+        Test that a client that sends 'Expect: 100-continue' and waits gets the
+        interim response, then the final response once it sent the body.
+    """
+    worker, listener, port, worker_thread = start_worker(create_echo_app())
+    
+    head = (b"POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n"
+            b"Expect: 100-continue\r\nConnection: close\r\n\r\n")
+    
+    sock = socket.create_connection(("127.0.0.1", port))
+    try:
+        sock.sendall(head)
+        sock.settimeout(3.0)
+        try:
+            interim = sock.recv(65536)
+        except socket.timeout:
+            interim = b""
+        sock.sendall(b"hello")
+        final = read_until_closed(sock)
+    finally:
+        sock.close()
+        stop_worker(worker, listener, worker_thread)
+    
+    if not interim.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"):
+        errmsg = f"Expected '100 Continue' before the body was sent, got {interim[:60]!r}"
+        raise AssertionError(errmsg)
+    
+    response = interim[len(b"HTTP/1.1 100 Continue\r\n\r\n"):] + final
+    if not response.startswith(b"HTTP/1.1 200") or not response.endswith(b"hello"):
+        errmsg = f"Expected the echoed body in a 200 response, got {response[:200]!r}"
+        raise AssertionError(errmsg)
+    
+    return

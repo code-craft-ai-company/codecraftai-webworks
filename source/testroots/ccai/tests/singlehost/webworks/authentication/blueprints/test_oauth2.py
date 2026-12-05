@@ -95,7 +95,7 @@ class MockCodeStore(AuthorizationCodeStore):
         return self._codes.pop(code, None)
 
 
-def _create_fresh_blueprint(clients=None, jwt_secret="test-secret",
+def _create_fresh_blueprint(clients=None, jwt_secret="test-secret-padded-to-the-hs256-minimum",
                             require_pkce=False):
     """
         Create a fresh OAuth2Blueprint subclass to avoid class-level
@@ -999,7 +999,7 @@ def test_tokens_are_issued_for_the_resource_owner_not_the_client():
         "Expected 200, got {} {!r}".format(token_response["status"], token_response["body"])
 
     claims = decode_jwt(
-        token_response["body"]["access_token"], "test-secret", algorithms=["HS256"]
+        token_response["body"]["access_token"], "test-secret-padded-to-the-hs256-minimum", algorithms=["HS256"]
     )
 
     assert claims["sub"] == RESOURCE_OWNER.identifier, \
@@ -1292,6 +1292,8 @@ def test_refresh_cannot_widen_scope():
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         "scope": "read write",
+        "client_id": "test-client",
+        "client_secret": "secret",
     }))
 
     assert response["status"] == 400, \
@@ -1305,7 +1307,8 @@ def test_refresh_cannot_widen_scope():
 def test_refresh_keeps_scope_and_subject_of_refresh_token():
     """
         A refresh issues an access token for the same user with the scope
-        of the refresh token.
+        of the refresh token. The confidential client the token was issued
+        to authenticates with its secret (MYT-260, decision D28).
     """
     blueprint = _create_fresh_blueprint(clients=_clients(CONFIDENTIAL_CLIENT))
 
@@ -1315,12 +1318,14 @@ def test_refresh_keeps_scope_and_subject_of_refresh_token():
     response = blueprint.token(MockJsonRequest(data={
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
+        "client_id": "test-client",
+        "client_secret": "secret",
     }))
 
     assert response["status"] == 200, \
         "Expected 200, got {} {!r}".format(response["status"], response["body"])
 
-    claims = decode_jwt(response["body"]["access_token"], "test-secret", algorithms=["HS256"])
+    claims = decode_jwt(response["body"]["access_token"], "test-secret-padded-to-the-hs256-minimum", algorithms=["HS256"])
     assert claims["sub"] == RESOURCE_OWNER.identifier and claims.get("scope") == "read", \
         "Expected the user and scope of the refresh token, got {!r}".format(claims)
 
@@ -1343,10 +1348,58 @@ def test_revoked_refresh_token_is_refused():
     response = blueprint.token(MockJsonRequest(data={
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
+        "client_id": "test-client",
+        "client_secret": "secret",
     }))
 
     assert response["status"] == 401, \
         "Expected 401, got {}".format(response["status"])
+
+    assert response["body"].get("error") == "invalid_grant", \
+        "Expected invalid_grant for a revoked token, got {!r}".format(response["body"])
+
+    return
+
+
+def test_refresh_without_client_credentials_is_refused_for_confidential_client():
+    """
+        MYT-260: a refresh token issued to a confidential client is not
+        redeemed without the client's credentials.
+    """
+    blueprint = _create_fresh_blueprint(clients=_clients(CONFIDENTIAL_CLIENT))
+
+    code = _code_from(_authorize(blueprint, scope="read"))
+    refresh_token = _exchange(blueprint, code)["body"]["refresh_token"]
+
+    response = blueprint.token(MockJsonRequest(data={
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    }))
+
+    assert response["status"] == 401 and response["body"].get("error") == "invalid_client", \
+        "Expected 401 invalid_client, got {} {!r}".format(response["status"], response["body"])
+
+    return
+
+
+def test_refresh_with_client_id_only_is_refused_for_confidential_client():
+    """
+        MYT-260: naming the confidential client without its secret is not
+        client authentication.
+    """
+    blueprint = _create_fresh_blueprint(clients=_clients(CONFIDENTIAL_CLIENT))
+
+    code = _code_from(_authorize(blueprint, scope="read"))
+    refresh_token = _exchange(blueprint, code)["body"]["refresh_token"]
+
+    response = blueprint.token(MockJsonRequest(data={
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": "test-client",
+    }))
+
+    assert response["status"] == 401 and response["body"].get("error") == "invalid_client", \
+        "Expected 401 invalid_client, got {} {!r}".format(response["status"], response["body"])
 
     return
 

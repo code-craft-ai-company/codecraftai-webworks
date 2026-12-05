@@ -88,6 +88,10 @@ class ServerConfig:
     timeout: int = 30
     keepalive: int = 2
     graceful_timeout: int = 30
+    # Time a client has to send the whole body of a request, counted from the
+    # end of its headers. 'timeout' only bounds the wait for each next byte.
+    # 0 = no limit beyond the per-read timeout.
+    body_timeout: int = 60
     
     # Limits
     max_request_size: int = DEFAULT_MAX_REQUEST_BODY_SIZE  # 0 = unlimited
@@ -100,6 +104,10 @@ class ServerConfig:
     ssl_certfile: Optional[str] = None
     ssl_keyfile: Optional[str] = None
     ssl_ca_certs: Optional[str] = None
+    # With ssl_ca_certs set, a client must present a certificate signed by
+    # those CAs. True lets a client connect without one (it is still verified
+    # when it presents one); the application can not tell the two apart.
+    ssl_client_cert_optional: bool = False
     
     # Development options
     reload: bool = False
@@ -151,6 +159,7 @@ class ServerConfig:
             ("timeout", "WSGI_SERVER_TIMEOUT"),
             ("keepalive", "WSGI_SERVER_KEEPALIVE"),
             ("graceful_timeout", "WSGI_SERVER_GRACEFUL_TIMEOUT"),
+            ("body_timeout", "WSGI_SERVER_BODY_TIMEOUT"),
             ("max_request_size", "WSGI_SERVER_MAX_REQUEST_SIZE"),
             ("max_request_line", "WSGI_SERVER_MAX_REQUEST_LINE"),
             ("max_header_size", "WSGI_SERVER_MAX_HEADER_SIZE"),
@@ -175,6 +184,7 @@ class ServerConfig:
             ("debug", "WSGI_SERVER_DEBUG"),
             ("access_log", "WSGI_SERVER_ACCESS_LOG"),
             ("error_log", "WSGI_SERVER_ERROR_LOG"),
+            ("ssl_client_cert_optional", "WSGI_SERVER_SSL_CLIENT_CERT_OPTIONAL"),
         ]
         
         for field_name, env_var in bool_fields:
@@ -225,10 +235,10 @@ class ServerConfig:
             "host", "port", "unix_socket", "backlog",
             "workers", "threads", "worker_class",
             "max_requests", "max_requests_jitter",
-            "timeout", "keepalive", "graceful_timeout",
+            "timeout", "keepalive", "graceful_timeout", "body_timeout",
             "max_request_size", "max_request_line", "max_header_size",
             "max_headers", "max_connections",
-            "ssl_certfile", "ssl_keyfile", "ssl_ca_certs",
+            "ssl_certfile", "ssl_keyfile", "ssl_ca_certs", "ssl_client_cert_optional",
             "reload", "debug",
             "access_log", "error_log", "log_level",
         }
@@ -294,6 +304,9 @@ class ServerConfig:
         
         if self.graceful_timeout < 0:
             errors.append(f"Graceful timeout must be non-negative, got {self.graceful_timeout}")
+        
+        if self.body_timeout < 0:
+            errors.append(f"Body timeout must be non-negative, got {self.body_timeout}")
         
         # Validate limits
         if self.max_request_size < 0:
@@ -361,6 +374,7 @@ class ServerConfig:
             "timeout": self.timeout,
             "keepalive": self.keepalive,
             "graceful_timeout": self.graceful_timeout,
+            "body_timeout": self.body_timeout,
             "max_request_size": self.max_request_size,
             "max_request_line": self.max_request_line,
             "max_header_size": self.max_header_size,
@@ -369,6 +383,7 @@ class ServerConfig:
             "ssl_certfile": self.ssl_certfile,
             "ssl_keyfile": self.ssl_keyfile,
             "ssl_ca_certs": self.ssl_ca_certs,
+            "ssl_client_cert_optional": self.ssl_client_cert_optional,
             "reload": self.reload,
             "debug": self.debug,
             "access_log": self.access_log,

@@ -12,10 +12,11 @@
     workers with these settings.
 """
 
+import ipaddress
 import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from ccai.webworks.prodserver.exceptions import ConfigurationError
 from ccai.webworks.wsgi.constants import DEFAULT_MAX_REQUEST_BODY_SIZE
@@ -45,6 +46,12 @@ VALID_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 
 # Valid log formats
 VALID_LOG_FORMATS = {"standard", "json"}
+
+# Values of operational_clients that are not a list of networks: the health
+# and metrics endpoints answer loopback clients only (the default), or every
+# client (the explicit opt-out)
+OPERATIONAL_CLIENTS_LOOPBACK = "loopback"
+OPERATIONAL_CLIENTS_PUBLIC = "public"
 
 
 class ServerState(Enum):
@@ -123,11 +130,18 @@ class ServerConfig:
     error_log: Optional[str] = None
     log_level: str = "INFO"
 
-    # Health checks
-    health_check_path: str = "/health"
+    # Health checks. None turns the endpoint off, the path reaches the application.
+    health_check_path: Optional[str] = "/health"
 
-    # Metrics
-    metrics_path: str = "/metrics"
+    # Metrics. None turns the endpoint off, the path reaches the application.
+    metrics_path: Optional[str] = "/metrics"
+
+    # The clients the health and metrics endpoints answer: "loopback" (the
+    # default: 127.0.0.0/8 and ::1, a scraper or health probe on the host or
+    # behind a local proxy), a list of client networks such as
+    # ["10.0.0.0/8", "fd00::/8"], or "public" for every client. A request from
+    # any other client is passed on to the application like any other path.
+    operational_clients: Union[str, Sequence[str]] = OPERATIONAL_CLIENTS_LOOPBACK
     statsd_host: Optional[str] = None
     statsd_port: int = 8125
 
@@ -242,13 +256,21 @@ class ServerConfig:
         if self.limit_memory is not None and self.limit_memory < 1:
             errors.append(f"Limit memory must be a positive number of bytes, got {self.limit_memory}")
 
-        # The production endpoints are matched against the request path
+        # The production endpoints are matched against the request path;
+        # None turns an endpoint off
         for option_name, path_value in (
             ("health_check_path", self.health_check_path),
             ("metrics_path", self.metrics_path),
         ):
+            if path_value is None:
+                continue
             if not isinstance(path_value, str) or not path_value.startswith("/"):
-                errors.append(f"{option_name} must be a path starting with '/', got {path_value!r}")
+                errors.append(f"{option_name} must be a path starting with '/' or None, got {path_value!r}")
+
+        try:
+            self.operational_networks()
+        except ValueError as clients_err:
+            errors.append(str(clients_err))
 
         if not isinstance(self.trace_header, str) or self.trace_header.strip() == "":
             errors.append(f"Trace header must be a header name, got {self.trace_header!r}")
@@ -276,6 +298,42 @@ class ServerConfig:
             raise ConfigurationError(errors)
 
         return
+
+    def operational_networks(self) -> Optional[List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]]]:
+        """
+            Resolve operational_clients into the client networks the health
+            and metrics endpoints answer.
+
+            :returns: The networks, or None when every client is answered
+                ("public").
+
+            :raises ValueError: If operational_clients is not "loopback",
+                "public" or a list of networks.
+        """
+        clients = self.operational_clients
+
+        if clients == OPERATIONAL_CLIENTS_PUBLIC:
+            return None
+
+        if clients == OPERATIONAL_CLIENTS_LOOPBACK:
+            clients = ["127.0.0.0/8", "::1/128"]
+
+        if isinstance(clients, str) or not isinstance(clients, (list, tuple)):
+            errmsg = (
+                f"operational_clients must be '{OPERATIONAL_CLIENTS_LOOPBACK}', "
+                f"'{OPERATIONAL_CLIENTS_PUBLIC}' or a list of networks, got {self.operational_clients!r}"
+            )
+            raise ValueError(errmsg)
+
+        rtnval: List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]] = []
+        for network_text in clients:
+            try:
+                rtnval.append(ipaddress.ip_network(str(network_text), strict=False))
+            except ValueError as network_err:
+                errmsg = f"operational_clients holds {network_text!r}, which is not a network: {network_err}"
+                raise ValueError(errmsg) from network_err
+
+        return rtnval
 
     def as_dict(self) -> Dict[str, Any]:
         """
@@ -324,6 +382,7 @@ class ServerConfig:
             "log_level": self.log_level,
             "health_check_path": self.health_check_path,
             "metrics_path": self.metrics_path,
+            "operational_clients": self.operational_clients,
             "statsd_host": self.statsd_host,
             "statsd_port": self.statsd_port,
             "trace_header": self.trace_header,

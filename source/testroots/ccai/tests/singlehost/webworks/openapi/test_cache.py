@@ -589,3 +589,40 @@ def test_cached_generator_refresh_rebuilds_after_a_descriptor_is_edited_in_place
         raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# Change detection (MYT-839)
+# =============================================================================
+
+class _MutableRegistry:
+    """
+        A registry whose descriptors a test can replace.
+    """
+
+    def __init__(self, descriptors):
+        self.descriptors = descriptors
+        return
+
+    def collect(self, *args, **kwargs):
+        rtnval = list(self.descriptors)
+        return rtnval
+
+
+def test_cached_generator_sees_replaced_route():
+    """
+        MYT-839: a route replaced by another (same endpoint count) is seen
+        by the development-mode cache.
+    """
+    registry = _MutableRegistry([_create_mock_descriptor(handler_name="handler_a", path="/a")])
+    generator = CachedOpenAPIGenerator(registry=registry, info=_create_default_info())
+    generator.generate()
+
+    registry.descriptors = [_create_mock_descriptor(handler_name="handler_b", path="/b")]
+    paths = sorted(generator.generate()["paths"])
+
+    if paths != ["/b"]:
+        errmsg = f"Cached spec still lists {paths} after /a was replaced by /b"
+        raise AssertionError(errmsg)
+
+    return

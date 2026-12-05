@@ -75,6 +75,9 @@ MARKDOWN_BARE_URL_PATTERN = re.compile(r"(?<![^\s*_~(])(?:https?://[A-Za-z0-9][^
 #: The characters trimmed from the end of a bare address, because they almost always end the sentence instead.
 MARKDOWN_BARE_URL_TRAILING_CHARACTERS = "?!.,:*_~'\""
 
+#: The characters of the name in a trailing entity-like '&name;' that is trimmed from a bare address
+MARKDOWN_ENTITY_NAME_CHARACTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
 #: The longest label a link reference may have.
 MARKDOWN_MAX_LABEL_LENGTH = 999
 
@@ -1147,21 +1150,35 @@ class InlineParser:
 
             :returns: The trimmed address.
         """
-        address = candidate
-        changed = True
-        while changed and address != "":
-            changed = False
-            last = address[-1]
-            if last in MARKDOWN_BARE_URL_TRAILING_CHARACTERS:
-                address = address[:-1]
-                changed = True
-            elif last == ")" and address.count(")") > address.count("("):
-                address = address[:-1]
-                changed = True
-            elif last == ";":
-                entity_match = re.search(r"&[A-Za-z0-9]+;$", address)
-                if entity_match is not None:
-                    address = address[:entity_match.start()]
-                    changed = True
+        # One backward scan over the candidate: 'end' moves left past what is
+        # trimmed and the address is cut once. The parentheses are counted
+        # once; trimming a ')' is the only step that changes the counts. A
+        # copy and a count per trimmed character made a long run of ')' or of
+        # '&a;' quadratic.
+        end = len(candidate)
+        opening_count = candidate.count("(")
+        closing_count = candidate.count(")")
 
+        while end > 0:
+            last = candidate[end - 1]
+            if last in MARKDOWN_BARE_URL_TRAILING_CHARACTERS:
+                end -= 1
+            elif last == ")" and closing_count > opening_count:
+                end -= 1
+                closing_count -= 1
+            elif last == ";":
+                # A trailing entity-like '&name;': the letters and digits
+                # before the ';' and an '&' before them
+                name_start = end - 1
+                while name_start > 0 and candidate[name_start - 1] in MARKDOWN_ENTITY_NAME_CHARACTERS:
+                    name_start -= 1
+
+                if name_start < end - 1 and name_start > 0 and candidate[name_start - 1] == "&":
+                    end = name_start - 1
+                else:
+                    break
+            else:
+                break
+
+        address = candidate[:end]
         return address

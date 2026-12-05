@@ -184,3 +184,88 @@ def test_most_restrictive_with_mixed_none_and_limits():
         raise AssertionError(errmsg)
     
     return
+
+
+# =============================================================================
+# RouteRateLimiter (MYT-262)
+# =============================================================================
+
+class _Clock:
+    """
+        A settable clock for the limiter.
+    """
+
+    def __init__(self):
+        self.now = 1000.0
+        return
+
+    def __call__(self):
+        return self.now
+
+
+def test_route_rate_limiter_refuses_beyond_the_limit():
+    """
+        MYT-262: RateLimit(1, 60) lets one request through and refuses the
+        next ones in the window with a Retry-After.
+    """
+    from ccai.webworks.endpoints.ratelimit import RouteRateLimiter
+
+    clock = _Clock()
+    limiter = RouteRateLimiter(clock=clock)
+    limit = RateLimit(requests=1, window=60)
+
+    first = limiter.check("/limited", "203.0.113.9", limit)
+    second = limiter.check("/limited", "203.0.113.9", limit)
+
+    if first != (True, 0):
+        raise AssertionError("Expected the first request to pass, got {!r}".format(first))
+
+    if second[0] is not False or not (1 <= second[1] <= 120):
+        raise AssertionError("Expected the second request refused with a Retry-After, got {!r}".format(second))
+
+    return
+
+
+def test_route_rate_limiter_is_per_client_and_recovers():
+    """
+        MYT-262: limits are counted per client, and a refused client is
+        served again once the window has passed.
+    """
+    from ccai.webworks.endpoints.ratelimit import RouteRateLimiter
+
+    clock = _Clock()
+    limiter = RouteRateLimiter(clock=clock)
+    limit = RateLimit(requests=2, window=10)
+
+    for _ in range(2):
+        limiter.check("/r", "a", limit)
+
+    if limiter.check("/r", "a", limit)[0] is not False:
+        raise AssertionError("Expected client 'a' to be refused")
+
+    if limiter.check("/r", "b", limit)[0] is not True:
+        raise AssertionError("Client 'b' was refused because of client 'a'")
+
+    allowed, retry_after = limiter.check("/r", "a", limit)
+    clock.now += retry_after
+    if limiter.check("/r", "a", limit)[0] is not True:
+        raise AssertionError("Client 'a' was still refused after Retry-After ({}s)".format(retry_after))
+
+    return
+
+
+def test_route_rate_limiter_state_is_bounded():
+    """
+        MYT-262: distinct clients do not grow the limiter without bound.
+    """
+    from ccai.webworks.endpoints.ratelimit import RouteRateLimiter
+
+    limiter = RouteRateLimiter(max_tracked_keys=100, clock=_Clock())
+    limit = RateLimit(requests=5, window=60)
+    for index in range(1000):
+        limiter.check("/r", "client-{}".format(index), limit)
+
+    if limiter.tracked_keys > 100:
+        raise AssertionError("Expected at most 100 tracked pairs, got {}".format(limiter.tracked_keys))
+
+    return

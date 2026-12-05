@@ -1180,3 +1180,36 @@ def test_handlers_return_response_objects():
             raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# Escaping (MYT-677)
+# =============================================================================
+
+HOSTILE_TITLE = 'Orders & "Billing" </title><script>alert(1)</script>'
+
+
+def test_swagger_ui_title_is_escaped():
+    """
+        MYT-677: the API title is HTML-escaped in the Swagger UI page.
+    """
+    blueprint = SwaggerUIBlueprint(_create_mock_generator(title=HOSTILE_TITLE))
+    page = blueprint.serve_ui()[0]
+
+    if "<script>alert(1)</script>" in page:
+        raise AssertionError("Unescaped title in the Swagger UI page")
+
+    return
+
+
+def test_swagger_ui_spec_path_is_js_quoted():
+    """
+        MYT-677: a quote in spec_path cannot break the initialiser script.
+    """
+    blueprint = SwaggerUIBlueprint(_create_mock_generator(), spec_path='/api/"v1"/openapi.json')
+    page = blueprint.serve_ui()[0]
+
+    if '"/api/"v1"/openapi.json"' in page:
+        raise AssertionError("spec_path inserted into JavaScript unquoted")
+
+    return

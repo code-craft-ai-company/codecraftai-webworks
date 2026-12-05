@@ -174,3 +174,76 @@ def test_snapshot_writer_keeps_the_snapshot_current():
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()
+
+
+# =============================================================================
+# Retired totals (MYT-266, MYT-840)
+# =============================================================================
+
+def test_retired_totals_keep_the_endpoint_key_cap():
+    """
+        Folding many workers into the retired totals keeps the endpoint keys
+        within MAX_ENDPOINT_KEYS (and the '__other__' bucket).
+    """
+    from ccai.webworks.prodserver.metricscollector import MAX_ENDPOINT_KEYS
+
+    directory = tempfile.mkdtemp(prefix="metricsstore-")
+    config = ServerConfig()
+    store = MetricsStore(directory, config)
+
+    try:
+        for generation in range(3):
+            pid = 4000 + generation
+            collector = MetricsCollector(config)
+            for index in range(MAX_ENDPOINT_KEYS + 200):
+                collector.record_request(f"/g{generation}/p{index}", "GET", 200, 1.0)
+            store.write_snapshot(collector, pid=pid)
+            store.retire_worker(pid)
+
+        with open(os.path.join(directory, RETIRED_FILE_NAME), "r", encoding="utf-8") as retired_file:
+            retired = json.load(retired_file)
+        totals = store.collect()
+    finally:
+        shutil.rmtree(directory)
+
+    key_count = len(retired["state"].get("request_counts", {}))
+    if key_count > MAX_ENDPOINT_KEYS + 1:
+        errmsg = f"Expected at most {MAX_ENDPOINT_KEYS + 1} endpoint keys after three generations, got {key_count}"
+        raise AssertionError(errmsg)
+
+    expected_total = 3 * (MAX_ENDPOINT_KEYS + 200)
+    if totals.get_request_count() != expected_total:
+        errmsg = f"Expected every request counted ({expected_total}), got {totals.get_request_count()}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_new_worker_with_a_reused_pid_is_counted():
+    """
+        A worker that gets the process ID of a retired worker has its requests
+        counted, while it runs and after it is retired.
+    """
+    directory = tempfile.mkdtemp(prefix="metricsstore-")
+    config = ServerConfig()
+    store = MetricsStore(directory, config)
+
+    try:
+        store.write_snapshot(_collector_with(10, 1), pid=4002)
+        store.retire_worker(4002)
+
+        # The operating system hands pid 4002 to a new worker
+        store.write_snapshot(_collector_with(5, 2), pid=4002)
+        live_total = store.collect().get_request_count()
+
+        store.retire_worker(4002)
+        retired_total = store.collect().get_request_count()
+    finally:
+        shutil.rmtree(directory)
+
+    if live_total != 15 or retired_total != 15:
+        errmsg = (f"Expected 15 requests (10 retired + 5 of the new worker), got {live_total} "
+                  f"while it runs and {retired_total} after it was retired")
+        raise AssertionError(errmsg)
+
+    return

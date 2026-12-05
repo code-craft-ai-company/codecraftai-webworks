@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, Optional, Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ccai.webworks.authentication.core import (
     AuthenticationContext,
@@ -150,43 +150,87 @@ class DigestIdentityProvider(Protocol):
 
 class NonceStore:
     """
-        In-memory store for nonce management.
+        Nonce management for Digest authentication.
         
-        This store tracks issued nonces and their metadata for validation
-        and replay attack prevention.
+        Nonces are stateless: each one carries its creation time and a
+        random part, signed with a key private to the store (HMAC-SHA256),
+        so a challenge costs no server memory and a nonce the store did not
+        issue is refused. State is kept only for nonces that clients have
+        used, to detect replayed nonce counts; it is bounded by
+        ``max_tracked_nonces`` and swept in amortised passes once a nonce
+        has outlived ``max_age_seconds``. When the bound is reached the
+        oldest tracked nonces are dropped and every nonce at least as old
+        becomes stale (the client is challenged again), so dropping state
+        never re-opens a replay.
     """
     
-    def __init__(self, max_age_seconds: float = 300.0):
+    #: Number of tracked-nonce updates between two sweeps of expired state.
+    SWEEP_INTERVAL: int = 256
+    
+    def __init__(self, max_age_seconds: float = 300.0, max_tracked_nonces: int = 10000):
         """
             Initialize the nonce store.
             
             :param max_age_seconds: Maximum age of a nonce in seconds.
                                    Defaults to 300 (5 minutes).
+            :param max_tracked_nonces: Most used nonces whose counts are
+                                       tracked at a time.
         """
         self._nonces: Dict[str, NonceData] = {}
         self._max_age_seconds = max_age_seconds
+        self._max_tracked_nonces = max(1, int(max_tracked_nonces))
+        self._signing_key: bytes = secrets.token_bytes(32)
+        self._stale_before: float = 0.0
+        self._updates_since_sweep: int = 0
+    
+    def _sign(self, payload: str) -> str:
+        """
+            Compute the signature of a nonce payload.
+            
+            :param payload: The ``timestamp:random`` part of the nonce.
+            
+            :returns: The hex signature.
+        """
+        rtnval = hmac.new(self._signing_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        return rtnval
+    
+    def _issued_at(self, nonce: str) -> Optional[float]:
+        """
+            Verify that a nonce was issued by this store.
+            
+            :param nonce: The nonce to check.
+            
+            :returns: The nonce's creation time, or None when the nonce
+                      is malformed or its signature does not verify.
+        """
+        if not isinstance(nonce, str):
+            return None
+        
+        parts = nonce.split(":")
+        if len(parts) != 3:
+            return None
+        
+        payload = "{}:{}".format(parts[0], parts[1])
+        if not hmac.compare_digest(self._sign(payload), parts[2]):
+            return None
+        
+        try:
+            rtnval = float(parts[0])
+        except ValueError:
+            return None
+        
+        return rtnval
     
     def create_nonce(self) -> str:
         """
-            Create a new nonce and store it.
+            Create a new signed nonce. Nothing is stored.
             
             :returns: The generated nonce string.
         """
-        # Generate a secure random nonce
         timestamp = time.time()
-        random_bytes = secrets.token_hex(16)
-        nonce = f"{timestamp}:{random_bytes}"
-        
-        # Store nonce data
-        self._nonces[nonce] = NonceData(
-            nonce=nonce,
-            created_at=timestamp,
-            count=0
-        )
-        
-        # Clean up old nonces
-        self._cleanup_expired()
-        
+        random_part = secrets.token_hex(16)
+        payload = "{}:{}".format(timestamp, random_part)
+        nonce = "{}:{}".format(payload, self._sign(payload))
         return nonce
     
     def validate_nonce(self, nonce: str) -> tuple:
@@ -196,20 +240,58 @@ class NonceStore:
             :param nonce: The nonce to validate.
             
             :returns: A tuple of (is_valid, is_stale).
-                     is_valid: True if nonce exists and is not expired.
-                     is_stale: True if nonce is expired but was valid.
+                     is_valid: True if the nonce was issued by this store,
+                     is not expired and has not been invalidated.
+                     is_stale: True if the nonce was issued by this store
+                     but has expired.
         """
-        if nonce not in self._nonces:
+        issued_at = self._issued_at(nonce)
+        if issued_at is None:
             return (False, False)
         
-        nonce_data = self._nonces[nonce]
-        age = time.time() - nonce_data.created_at
+        nonce_data = self._nonces.get(nonce)
+        if nonce_data is not None and nonce_data.count < 0:
+            # Invalidated
+            return (False, False)
         
-        if age > self._max_age_seconds:
+        age = time.time() - issued_at
+        if age > self._max_age_seconds or issued_at <= self._stale_before:
             # Nonce is stale
             return (False, True)
         
         return (True, False)
+    
+    def _tracked(self, nonce: str) -> Optional[NonceData]:
+        """
+            Get (creating if needed) the tracked state of a nonce issued by
+            this store.
+            
+            :param nonce: The nonce.
+            
+            :returns: The nonce's state, or None for a nonce this store
+                      did not issue.
+        """
+        nonce_data = self._nonces.get(nonce)
+        if nonce_data is not None:
+            return nonce_data
+        
+        issued_at = self._issued_at(nonce)
+        if issued_at is None:
+            return None
+        
+        self._updates_since_sweep += 1
+        if self._updates_since_sweep >= self.SWEEP_INTERVAL or len(self._nonces) >= self._max_tracked_nonces:
+            self._cleanup_expired()
+        
+        while len(self._nonces) >= self._max_tracked_nonces:
+            oldest_nonce = min(self._nonces, key=lambda key: self._nonces[key].created_at)
+            oldest_data = self._nonces.pop(oldest_nonce)
+            if oldest_data.created_at > self._stale_before:
+                self._stale_before = oldest_data.created_at
+        
+        nonce_data = NonceData(nonce=nonce, created_at=issued_at, count=0)
+        self._nonces[nonce] = nonce_data
+        return nonce_data
     
     def increment_count(self, nonce: str) -> int:
         """
@@ -217,12 +299,14 @@ class NonceStore:
             
             :param nonce: The nonce to increment.
             
-            :returns: The new count value.
+            :returns: The new count value, or 0 for a nonce this store did
+                      not issue.
         """
-        if nonce in self._nonces:
-            self._nonces[nonce].count += 1
-            return self._nonces[nonce].count
-        return 0
+        nonce_data = self._tracked(nonce)
+        if nonce_data is None:
+            return 0
+        nonce_data.count += 1
+        return nonce_data.count
     
     def record_count(self, nonce: str, count: int) -> int:
         """
@@ -232,13 +316,14 @@ class NonceStore:
             :param count: The nonce count the client sent.
             
             :returns: The highest count recorded for the nonce, or 0 if
-                      the nonce is not known.
+                      the nonce was not issued by this store.
         """
-        if nonce in self._nonces:
-            if count > self._nonces[nonce].count:
-                self._nonces[nonce].count = count
-            return self._nonces[nonce].count
-        return 0
+        nonce_data = self._tracked(nonce)
+        if nonce_data is None:
+            return 0
+        if count > nonce_data.count:
+            nonce_data.count = count
+        return nonce_data.count
     
     def get_count(self, nonce: str) -> int:
         """
@@ -246,10 +331,11 @@ class NonceStore:
             
             :param nonce: The nonce to look up.
             
-            :returns: The current count, or 0 if nonce not found.
+            :returns: The current count, or 0 if the nonce has not been used.
         """
-        if nonce in self._nonces:
-            return self._nonces[nonce].count
+        nonce_data = self._nonces.get(nonce)
+        if nonce_data is not None:
+            return nonce_data.count
         return 0
     
     def invalidate(self, nonce: str) -> bool:
@@ -258,21 +344,26 @@ class NonceStore:
             
             :param nonce: The nonce to invalidate.
             
-            :returns: True if nonce was found and removed, False otherwise.
+            :returns: True if the nonce was issued by this store and was
+                      still valid, False otherwise.
         """
-        if nonce in self._nonces:
-            del self._nonces[nonce]
-            return True
-        return False
+        is_valid, _ = self.validate_nonce(nonce)
+        if not is_valid:
+            return False
+        nonce_data = self._tracked(nonce)
+        nonce_data.count = -1
+        return True
     
     def _cleanup_expired(self) -> None:
         """
-            Remove expired nonces from the store.
+            Remove the state of nonces that have expired (an expired nonce
+            is refused as stale whatever its state).
         """
+        self._updates_since_sweep = 0
         current_time = time.time()
         expired = [
             nonce for nonce, data in self._nonces.items()
-            if current_time - data.created_at > self._max_age_seconds * 2
+            if current_time - data.created_at > self._max_age_seconds
         ]
         for nonce in expired:
             del self._nonces[nonce]
@@ -664,20 +755,34 @@ class DigestAuthenticator:
         """
             Extract the request target (path plus query string).
             
+            The raw (still percent-encoded) path is used when the server
+            supplied it (ASGI ``raw_path``), since that is what a client
+            signs; otherwise the decoded path.
+            
             :param request: The HTTP request object.
             
             :returns: The request target, or None when the request does
                       not expose its path.
         """
         path = None
+        raw_path = None
         query_string = None
         
         if isinstance(request, dict):
             path = request.get("path")
+            raw_path = request.get("raw_path")
             query_string = request.get("query_string")
         else:
             path = getattr(request, "path", None)
             query_string = getattr(request, "query_string", None)
+            scope = getattr(request, "scope", None)
+            if isinstance(scope, dict):
+                raw_path = scope.get("raw_path")
+        
+        if isinstance(raw_path, (bytes, bytearray)) and len(raw_path) > 0:
+            path = bytes(raw_path).decode("latin-1")
+        elif isinstance(raw_path, str) and len(raw_path) > 0:
+            path = raw_path
         
         if not isinstance(path, str) or len(path) == 0:
             return None
@@ -719,6 +824,18 @@ class DigestAuthenticator:
         rtnval = hmac.compare_digest(
             signed_target.encode("utf-8"), request_target.encode("utf-8")
         )
+        
+        if rtnval is False:
+            # The server may only know the decoded path; compare the paths
+            # percent-decoded (the query strings as they are).
+            signed_path, _, signed_query = signed_target.partition("?")
+            target_path, _, target_query = request_target.partition("?")
+            signed_canonical = "{}?{}".format(unquote(signed_path), signed_query)
+            target_canonical = "{}?{}".format(unquote(target_path), target_query)
+            rtnval = hmac.compare_digest(
+                signed_canonical.encode("utf-8"), target_canonical.encode("utf-8")
+            )
+        
         return rtnval
     
     def _parse_digest_header(self, auth_header: str) -> DigestCredentials:

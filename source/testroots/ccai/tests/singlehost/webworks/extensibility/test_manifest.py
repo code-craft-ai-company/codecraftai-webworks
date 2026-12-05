@@ -12,6 +12,7 @@ import string
 import tempfile
 
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -1218,5 +1219,72 @@ def test_property_13_manifest_validate_detects_empty_required_fields():
                     iteration, field_name, errors
                 )
                 raise AssertionError(errmsg)
+
+    return
+
+
+# =============================================================================
+# Field types (MYT-837)
+# =============================================================================
+
+def _manifest_from_yaml_text(text: str) -> Any:
+    """
+        Parse a YAML manifest; return the manifest or the
+        ExtensionManifestError it raised.
+    """
+    try:
+        rtnval = ExtensionManifest.from_yaml(text)
+    except ExtensionManifestError as err:
+        rtnval = err
+    return rtnval
+
+
+def test_manifest_empty_name_is_rejected():
+    """
+        MYT-837: 'name:' with no value is not the string 'None'.
+    """
+    result = _manifest_from_yaml_text('name:\nversion: "1.0.0"\nentry_point: pkg.mod.Cls\n')
+
+    if not isinstance(result, ExtensionManifestError):
+        raise AssertionError("Expected ExtensionManifestError for an empty name, got {!r}".format(result.name))
+
+    return
+
+
+def test_manifest_scalar_dependencies_rejected_not_split():
+    """
+        MYT-837: 'dependencies: auth' is refused rather than split into
+        ['a', 'u', 't', 'h'].
+    """
+    result = _manifest_from_yaml_text('name: ext\nversion: "1.0.0"\nentry_point: pkg.mod.Cls\ndependencies: auth\n')
+
+    if not isinstance(result, ExtensionManifestError):
+        raise AssertionError("Expected ExtensionManifestError, got dependencies {!r}".format(result.dependencies))
+
+    return
+
+
+def test_manifest_null_dependencies_is_empty_list():
+    """
+        MYT-837: 'dependencies:' (null) means no dependencies instead of a
+        bare TypeError.
+    """
+    result = _manifest_from_yaml_text('name: ext\nversion: "1.0.0"\nentry_point: pkg.mod.Cls\ndependencies:\n')
+
+    if isinstance(result, ExtensionManifestError) or result.dependencies != []:
+        raise AssertionError("Expected dependencies [], got {!r}".format(result))
+
+    return
+
+
+def test_manifest_numeric_version_is_rejected():
+    """
+        MYT-837: an unquoted YAML version (1.10 read as the float 1.1) is
+        refused with a hint to quote it.
+    """
+    result = _manifest_from_yaml_text('name: ext\nversion: 1.10\nentry_point: pkg.mod.Cls\n')
+
+    if not isinstance(result, ExtensionManifestError) or "quote" not in str(result):
+        raise AssertionError("Expected ExtensionManifestError with a hint to quote, got {!r}".format(result))
 
     return

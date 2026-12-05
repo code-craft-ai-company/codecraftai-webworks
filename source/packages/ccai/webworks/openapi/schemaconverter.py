@@ -17,14 +17,17 @@ __author__ = "Code Craft AI LLC"
 __copyright__ = "Copyright 2025, Code Craft AI LLC"
 __credits__ = []
 
+import collections.abc
 import copy
 import dataclasses
+import enum
 
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, Dict, List, Set, Tuple, Type
 from uuid import UUID
 
+from ccai.webworks.endpoints.rest.serialization import to_json_compatible
 from ccai.webworks.endpoints.typeinspection import UNION_ORIGINS, resolve_field_types
 
 try:
@@ -50,6 +53,28 @@ COMPONENT_SCHEMAS_PREFIX = "#/components/schemas/"
 
 # Keywords whose value is a list of schemas.
 _SCHEMA_LIST_KEYWORDS = ("anyOf", "oneOf", "allOf")
+
+# Origins of the generic sequence types documented as arrays, and of the
+# set types documented as arrays of unique items.
+_SEQUENCE_ORIGINS = (
+    list,
+    tuple,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+    collections.abc.Iterable,
+    collections.abc.Collection,
+)
+_SET_ORIGINS = (set, frozenset, collections.abc.Set, collections.abc.MutableSet)
+_MAPPING_ORIGINS = (dict, collections.abc.Mapping, collections.abc.MutableMapping)
+
+# The bare (unparameterised) container types.
+_BARE_CONTAINER_SCHEMAS: Dict[Type, Dict[str, Any]] = {
+    list: {"type": "array", "items": {}},
+    tuple: {"type": "array", "items": {}},
+    set: {"type": "array", "items": {}, "uniqueItems": True},
+    frozenset: {"type": "array", "items": {}, "uniqueItems": True},
+    dict: {"type": "object"},
+}
 
 
 # Type mapping for Python primitives to JSON Schema representations.
@@ -111,6 +136,17 @@ class SchemaConverter:
                 result = dict(PYTHON_TO_JSON_SCHEMA[python_type])
                 return result
 
+            # Bare containers (``list``, ``tuple``, ``set``, ``dict``)
+            if python_type in _BARE_CONTAINER_SCHEMAS:
+                result = copy.deepcopy(_BARE_CONTAINER_SCHEMAS[python_type])
+                return result
+
+        # Enum: the values of its members
+        if isinstance(python_type, type) and issubclass(python_type, enum.Enum):
+            member_values = [member.value for member in python_type]
+            result = self._convert_enum_values(values=member_values)
+            return result
+
         # Handle generic types (List, Dict, Optional, Union)
         origin = _get_origin(python_type) if _get_origin is not None else None
         args = _get_args(python_type) if _get_args is not None else ()
@@ -162,7 +198,12 @@ class SchemaConverter:
 
                 self._processing.add(python_type)
                 schema = self._convert_pydantic(model_type=python_type)
-                self._schema_cache[schema_name] = schema
+                # A recursive model comes back as a $ref to its own
+                # definition, which convert_json_schema() has already
+                # moved to the component schemas: keep that definition.
+                is_self_reference = schema == {"$ref": ref_path} and schema_name in self._schema_cache
+                if is_self_reference is False:
+                    self._schema_cache[schema_name] = schema
                 self._refs[python_type] = ref_path
                 self._processing.discard(python_type)
 
@@ -347,8 +388,18 @@ class SchemaConverter:
             has_default_factory = field.default_factory is not dataclasses.MISSING
 
             if has_default:
-                field_schema = dict(field_schema)
-                field_schema["default"] = field.default
+                # The default is written as JSON (an Enum as its value, a
+                # date as ISO text, a Decimal as text); one JSON cannot
+                # represent is left out rather than break the document.
+                try:
+                    json_default = to_json_compatible(field.default)
+                    has_json_default = True
+                except (TypeError, ValueError):
+                    json_default = None
+                    has_json_default = False
+                if has_json_default is True:
+                    field_schema = dict(field_schema)
+                    field_schema["default"] = json_default
             elif has_default_factory:
                 # We note the presence of a factory but do not call it
                 pass
@@ -436,14 +487,31 @@ class SchemaConverter:
 
             :returns: A JSON Schema dictionary for the generic type.
         """
-        # Handle List[T]
-        if origin is list:
+        # Handle Literal["a", "b"]
+        if origin is typing.Literal:
+            result = self._convert_enum_values(values=list(args))
+            return result
+
+        # Handle Tuple[T, ...] and fixed Tuple[A, B]
+        if origin is tuple:
+            result = self._convert_tuple(args=args)
+            return result
+
+        # Handle List[T], Sequence[T] and the like
+        if origin in _SEQUENCE_ORIGINS:
             item_type = args[0] if len(args) > 0 else Any
             result = self._convert_list(item_type=item_type)
             return result
 
-        # Handle Dict[K, V]
-        if origin is dict:
+        # Handle Set[T] / FrozenSet[T]
+        if origin in _SET_ORIGINS:
+            item_type = args[0] if len(args) > 0 else Any
+            result = self._convert_list(item_type=item_type)
+            result["uniqueItems"] = True
+            return result
+
+        # Handle Dict[K, V] and Mapping[K, V]
+        if origin in _MAPPING_ORIGINS:
             key_type = args[0] if len(args) > 0 else str
             value_type = args[1] if len(args) > 1 else Any
             result = self._convert_dict(key_type=key_type, value_type=value_type)
@@ -472,6 +540,82 @@ class SchemaConverter:
 
         # Fallback
         result = {"type": "object"}
+        return result
+
+    def _convert_enum_values(self, values: List[Any]) -> Dict[str, Any]:
+        """
+            Convert the allowed values of an Enum or a Literal to a JSON
+            Schema ``enum``, with the JSON type the values share.
+
+            :param values: The allowed values.
+
+            :returns: A JSON Schema dictionary with ``enum`` (and ``type``
+                      when every value has the same JSON type).
+        """
+        json_values = [to_json_compatible(value) for value in values]
+
+        json_types = set()
+        for json_value in json_values:
+            if json_value is None:
+                json_types.add("null")
+            elif isinstance(json_value, bool):
+                json_types.add("boolean")
+            elif isinstance(json_value, int):
+                json_types.add("integer")
+            elif isinstance(json_value, float):
+                json_types.add("number")
+            elif isinstance(json_value, str):
+                json_types.add("string")
+            elif isinstance(json_value, list):
+                json_types.add("array")
+            else:
+                json_types.add("object")
+
+        result: Dict[str, Any] = {}
+        if json_types == {"integer", "number"}:
+            result["type"] = "number"
+        elif len(json_types) == 1 and "null" not in json_types:
+            result["type"] = json_types.pop()
+
+        result["enum"] = json_values
+        return result
+
+    def _convert_tuple(self, args: Tuple) -> Dict[str, Any]:
+        """
+            Convert a ``Tuple`` type to a JSON Schema array definition.
+
+            ``Tuple[T, ...]`` is an array of T. A fixed ``Tuple[A, B]`` is an
+            array of exactly that many items whose items are any of the
+            member types (OpenAPI 3.0 has no per-position item schemas).
+
+            :param args: The type arguments of the tuple.
+
+            :returns: A JSON Schema dictionary with ``type: array``.
+        """
+        if len(args) == 0 or (len(args) == 1 and args[0] == ()):
+            result = {"type": "array", "items": {}}
+            return result
+
+        if len(args) == 2 and args[1] is Ellipsis:
+            result = self._convert_list(item_type=args[0])
+            return result
+
+        distinct_types = []
+        for member_type in args:
+            if member_type not in distinct_types:
+                distinct_types.append(member_type)
+
+        if len(distinct_types) == 1:
+            items_schema = self.convert(python_type=distinct_types[0])
+        else:
+            items_schema = self._convert_union(types=tuple(distinct_types))
+
+        result = {
+            "type": "array",
+            "items": items_schema,
+            "minItems": len(args),
+            "maxItems": len(args),
+        }
         return result
 
     def _convert_list(self, item_type: Type) -> Dict[str, Any]:

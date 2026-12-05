@@ -205,23 +205,113 @@ class ExtensionManifest:
             errmsg = "Manifest is missing required fields: {}".format(", ".join(missing_fields))
             raise ExtensionManifestError(errmsg)
 
+        config_schema = data.get("config_schema", None)
+        if config_schema is not None and not isinstance(config_schema, dict):
+            errmsg = "Manifest field 'config_schema' must be a mapping, got {!r}".format(config_schema)
+            raise ExtensionManifestError(errmsg)
+
         manifest = cls(
-            name=str(data["name"]),
-            version=str(data["version"]),
-            entry_point=str(data["entry_point"]),
-            description=str(data.get("description", "")),
-            author=str(data.get("author", "")),
-            license=str(data.get("license", "")),
-            homepage=str(data.get("homepage", "")),
-            dependencies=list(data.get("dependencies", [])),
-            optional_dependencies=list(data.get("optional_dependencies", [])),
-            framework_dependencies=list(data.get("framework_dependencies", [])),
-            provides_extension_points=list(data.get("provides_extension_points", [])),
-            consumes_extension_points=list(data.get("consumes_extension_points", [])),
-            config_schema=data.get("config_schema", None),
+            name=cls._read_required_string(data, "name"),
+            version=cls._read_required_string(data, "version"),
+            entry_point=cls._read_required_string(data, "entry_point"),
+            description=cls._read_optional_string(data, "description"),
+            author=cls._read_optional_string(data, "author"),
+            license=cls._read_optional_string(data, "license"),
+            homepage=cls._read_optional_string(data, "homepage"),
+            dependencies=cls._read_string_list(data, "dependencies"),
+            optional_dependencies=cls._read_string_list(data, "optional_dependencies"),
+            framework_dependencies=cls._read_string_list(data, "framework_dependencies"),
+            provides_extension_points=cls._read_string_list(data, "provides_extension_points"),
+            consumes_extension_points=cls._read_string_list(data, "consumes_extension_points"),
+            config_schema=config_schema,
         )
 
         return manifest
+
+    @staticmethod
+    def _read_required_string(data: Dict[str, Any], field_name: str) -> str:
+        """
+            Read a required manifest field that must be a non-empty string.
+
+            :param data: The manifest dictionary.
+            :param field_name: The field to read.
+
+            :returns: The value.
+
+            :raises ExtensionManifestError: If the value is not a non-empty
+                                            string.
+        """
+        value = data.get(field_name)
+
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and field_name == "version":
+            errmsg = (
+                "Manifest field 'version' must be a string, got the number {!r}; quote it "
+                "(version: \"{}\") so that, for example, 1.10 is not read as 1.1"
+            ).format(value, value)
+            raise ExtensionManifestError(errmsg)
+
+        if not isinstance(value, str) or len(value.strip()) == 0:
+            errmsg = "Manifest field '{}' must be a non-empty string, got {!r}".format(field_name, value)
+            raise ExtensionManifestError(errmsg)
+
+        return value
+
+    @staticmethod
+    def _read_optional_string(data: Dict[str, Any], field_name: str) -> str:
+        """
+            Read an optional manifest field that must be a string.
+
+            :param data: The manifest dictionary.
+            :param field_name: The field to read.
+
+            :returns: The value, or "" when it is missing or null.
+
+            :raises ExtensionManifestError: If the value is not a string.
+        """
+        value = data.get(field_name)
+
+        if value is None:
+            return ""
+
+        if not isinstance(value, str):
+            errmsg = "Manifest field '{}' must be a string, got {!r}".format(field_name, value)
+            raise ExtensionManifestError(errmsg)
+
+        return value
+
+    @staticmethod
+    def _read_string_list(data: Dict[str, Any], field_name: str) -> List[str]:
+        """
+            Read an optional manifest field that must be a list of strings.
+
+            :param data: The manifest dictionary.
+            :param field_name: The field to read.
+
+            :returns: The list, or [] when it is missing or null.
+
+            :raises ExtensionManifestError: If the value is not a list of
+                                            strings (a single string is not
+                                            split into characters).
+        """
+        value = data.get(field_name)
+
+        if value is None:
+            return []
+
+        if not isinstance(value, (list, tuple)):
+            errmsg = "Manifest field '{}' must be a list of strings, got {!r}".format(field_name, value)
+            raise ExtensionManifestError(errmsg)
+
+        rtnval: List[str] = []
+        for item in value:
+            if not isinstance(item, str) or len(item.strip()) == 0:
+                errmsg = "Manifest field '{}' must be a list of non-empty strings, got the item {!r}".format(
+                    field_name, item
+                )
+                raise ExtensionManifestError(errmsg)
+            rtnval.append(item)
+
+        return rtnval
 
     def _to_dict(self) -> Dict[str, Any]:
         """

@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ccai.webworks.authentication.bearer import (
     TokenStore,
+    check_jwt_secret_strength,
     decode_jwt,
     encode_jwt,
     generate_token_id,
@@ -436,6 +437,8 @@ class BearerAuthBlueprint(SecurityBlueprint):
             response = cls.format_error(error, status_code=500)
             return response
 
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
+
         inactive_response = {
             "status": 200,
             "body": {"active": False},
@@ -655,6 +658,8 @@ class BearerAuthBlueprint(SecurityBlueprint):
             response = cls.format_error(error, status_code=500)
             return response
 
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
+
         invalid_token_error = AuthError(
             error=cls.INVALID_GRANT_ERROR_CODE,
             error_description="Invalid or expired refresh token"
@@ -812,6 +817,8 @@ class BearerAuthBlueprint(SecurityBlueprint):
             response = cls.format_error(error, status_code=500)
             return response
 
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
+
         # Pre-authentication hook
         if request is not None:
             pre_error = cls.pre_authenticate(request)
@@ -959,6 +966,8 @@ class BearerAuthBlueprint(SecurityBlueprint):
             )
             response = cls.format_error(error, status_code=500)
             return response
+
+        check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
 
         now = time.time()
 

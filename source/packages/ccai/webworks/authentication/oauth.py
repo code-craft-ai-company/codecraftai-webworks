@@ -727,7 +727,10 @@ class OAuthClient:
 
         # Build the claims registry. ``essential: True, value: …``
         # asserts the claim is present and equals the expected
-        # value; missing or mismatched claims raise.
+        # value; missing or mismatched claims raise. ``exp`` and ``iat``
+        # are REQUIRED in an ID token (OIDC Core 2 and 3.1.3.7); the
+        # registry checks ``exp`` against the clock when present, so it
+        # must be present.
         claims_options: Dict[str, Any] = {
             "iss": {
                 "essential": True,
@@ -736,6 +739,12 @@ class OAuthClient:
             "aud": {
                 "essential": True,
                 "value": self._client_id,
+            },
+            "exp": {
+                "essential": True,
+            },
+            "iat": {
+                "essential": True,
             },
         }
 

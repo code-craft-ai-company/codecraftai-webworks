@@ -1651,3 +1651,18 @@ def test_config_schema_validate_shows_value_of_key_that_is_not_sensitive():
         raise AssertionError(errmsg)
     
     return
+
+
+def test_coerce_value_bool_to_str_is_lowercase():
+    """
+        MYT-833: a boolean read for a str key becomes 'true' / 'false'
+        (the bool branch was unreachable behind the numeric one).
+    """
+    result_true = coerce_value(True, str)
+    result_false = coerce_value(False, str)
+
+    if result_true != "true" or result_false != "false":
+        errmsg = f"Expected 'true' / 'false', got {result_true!r} / {result_false!r}"
+        raise AssertionError(errmsg)
+
+    return

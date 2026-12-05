@@ -137,7 +137,7 @@ def test_challenges_of_all_capable_authenticators_are_combined():
     """
     system = AuthenticationSystem()
     system.register(BasicAuthenticator(StaticIdentityProvider(), realm="Site"), priority=10)
-    system.register(BearerAuthenticator(jwt_secret="secret", realm="API"), priority=20)
+    system.register(BearerAuthenticator(jwt_secret="secret-padded-to-the-hs256-minimum", realm="API"), priority=20)
     
     result = run_async(system.authenticate(create_request()))
     

@@ -26,7 +26,7 @@ import dataclasses
 import functools
 import sys
 
-from typing import Any, Dict, TYPE_CHECKING, Union
+from typing import Any, Dict, List, TYPE_CHECKING, Union
 
 from ccai.webworks.devexp.apploader import ApplicationLoadError
 from ccai.webworks.devexp.apploader import load_application
@@ -37,6 +37,8 @@ from ccai.webworks.devexp.cli.exitcodes import EXIT_CONFIG_ERROR
 from ccai.webworks.prodserver.exceptions import ConfigurationError
 from ccai.webworks.prodserver.productionserver import ProductionServer
 from ccai.webworks.prodserver.serverconfig import (
+    OPERATIONAL_CLIENTS_LOOPBACK,
+    OPERATIONAL_CLIENTS_PUBLIC,
     ServerConfig,
     VALID_LOG_FORMATS,
     VALID_LOG_LEVELS,
@@ -107,6 +109,10 @@ def _coerce_config_value(field: "dataclasses.Field", value: Any) -> Any:
     if not isinstance(value, str):
         return value
 
+    if field.name == "operational_clients":
+        rtnval = _operational_clients_value(value)
+        return rtnval
+
     field_type = field.type
     optional = False
 
@@ -124,14 +130,38 @@ def _coerce_config_value(field: "dataclasses.Field", value: Any) -> Any:
         return rtnval
 
     if field_type is int:
+        # The umask is octal everywhere ("022"), as on the command line;
+        # the other whole-number options take any integer literal.
+        converter = _umask_value if field.name == "umask" else (lambda text: int(text.strip(), 0))
         try:
-            rtnval = int(value.strip(), 0)
+            rtnval = converter(value)
         except ValueError as value_err:
             errors = [f"{CONFIG_SECTION}.{field.name} must be a whole number, got {value!r}"]
             raise ConfigurationError(errors) from value_err
         return rtnval
 
     return value
+
+
+def _operational_clients_value(text: str) -> Union[str, List[str]]:
+    """
+        Read operational_clients given as text (the command line or an
+        environment variable).
+
+        :param text: "loopback", "public", or client networks separated by
+                     commas ("10.0.0.0/8,fd00::/8").
+
+        :returns: "loopback", "public", or the list of networks; the
+                  networks are checked by ServerConfig.validate().
+    """
+    stripped = text.strip()
+
+    if stripped.lower() in (OPERATIONAL_CLIENTS_LOOPBACK, OPERATIONAL_CLIENTS_PUBLIC):
+        rtnval: Union[str, List[str]] = stripped.lower()
+    else:
+        rtnval = [network.strip() for network in stripped.split(",") if network.strip() != ""]
+
+    return rtnval
 
 
 def _umask_value(text: str) -> int:
@@ -271,6 +301,21 @@ class ProdServeCommand(CLICommand):
         logging_group.add_argument("--error-log", type=str, default=None, help="Error log file. Default: standard error.")
         logging_group.add_argument("--health-check-path", type=str, default=None, help="Path of the health endpoint. Default: /health.")
         logging_group.add_argument("--metrics-path", type=str, default=None, help="Path of the Prometheus metrics endpoint. Default: /metrics.")
+        logging_group.add_argument(
+            "--no-health-check", dest="disable_health_check", action="store_true", default=None,
+            help="Turn the health endpoint off; its path reaches the application.",
+        )
+        logging_group.add_argument(
+            "--no-metrics", dest="disable_metrics", action="store_true", default=None,
+            help="Turn the metrics endpoint off; its path reaches the application.",
+        )
+        logging_group.add_argument(
+            "--operational-clients", type=_operational_clients_value, default=None,
+            help=(
+                "Clients the health and metrics endpoints answer: 'loopback' (default), "
+                "'public', or comma-separated networks such as 10.0.0.0/8,fd00::/8."
+            ),
+        )
         logging_group.add_argument("--statsd-host", type=str, default=None, help="StatsD host.")
         logging_group.add_argument("--statsd-port", type=int, default=None, help="StatsD port. Default: 8125.")
         logging_group.add_argument("--trace-header", type=str, default=None, help="Request ID header. Default: X-Request-ID.")
@@ -317,6 +362,14 @@ class ProdServeCommand(CLICommand):
             option_value = getattr(args, field_name, None)
             if option_value is not None:
                 values[field_name] = option_value
+
+        # None cannot be given as an option value, so the endpoints are
+        # turned off with flags (or "none" in the configuration section).
+        if getattr(args, "disable_health_check", None) is True:
+            values["health_check_path"] = None
+
+        if getattr(args, "disable_metrics", None) is True:
+            values["metrics_path"] = None
 
         rtnval = ServerConfig(**values)
         return rtnval

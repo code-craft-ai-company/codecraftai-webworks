@@ -6,6 +6,7 @@
     and process HTTP requests by invoking the WSGI application.
 """
 
+import contextlib
 import logging
 import os
 import random
@@ -16,7 +17,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Deque, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, Iterator, Optional, Tuple
 
 from ccai.webworks.wsgi.clientconnection import ClientConnection
 from ccai.webworks.wsgi.serverconfig import ServerConfig
@@ -47,6 +48,36 @@ _POLL_INTERVAL: float = 1.0
 # Bounds for reading what a client is still sending after an error response
 _LINGER_SECONDS: float = 1.0
 _LINGER_BYTES: int = 262144
+
+
+# Errors a socket write reports when the client went away or stopped reading.
+# Windows often reports a dropped connection as aborted (WSAECONNABORTED).
+_CLIENT_GONE_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, socket.timeout)
+
+
+class _ClientGone(Exception):
+    """
+        The client went away or stopped reading while the server wrote the response.
+
+        Raised only for the server's own writes to the client socket. The same
+        errors raised by the application (a TimeoutError of a database call, a
+        reset connection to a cache) are application errors and answered 500.
+    """
+
+
+@contextlib.contextmanager
+def _writing_to_client() -> Iterator[None]:
+    """
+        Mark a block of writes to the client socket: a lost-connection error
+        raised in it becomes _ClientGone.
+
+        :raises: _ClientGone if a write found the client gone.
+    """
+    try:
+        yield
+    except _CLIENT_GONE_ERRORS as conn_err:
+        raise _ClientGone(str(conn_err)) from conn_err
+    return
 
 
 class Worker:
@@ -1185,10 +1216,10 @@ class Worker:
             with self._lock:
                 self._total_requests += 1
         
-        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, socket.timeout) as conn_err:
-            # The client went away or stopped reading. The application is
-            # not asked for more and the connection is closed. Windows often
-            # reports a dropped connection as aborted (WSAECONNABORTED).
+        except _ClientGone as conn_err:
+            # The client went away or stopped reading while the response was
+            # written. The application is not asked for more and the
+            # connection is closed.
             _logger.debug(
                 "Worker %d: client %s lost while responding: %s",
                 self._worker_id,
@@ -1258,6 +1289,8 @@ class Worker:
             
             :param response_iter: The iterable the application returned.
             :param start_response: The start_response object of the request.
+            
+            :raises: _ClientGone if the client went away while it was written.
         """
         # A body that is a list of one item has a known size, which lets
         # the response carry a Content-Length the application did not set.
@@ -1268,23 +1301,27 @@ class Worker:
         
         writer = start_response.writer
         
+        # Asking the iterable for the next item runs application code, only
+        # the writes are the server's own.
         for chunk in response_iter:
             if len(chunk) == 0:
                 continue
             
-            if not start_response.headers_sent:
-                if known_size is not None:
-                    start_response.set_known_body_size(known_size)
-                start_response.send_headers()
-            
-            writer.write_body(chunk)
-            
-            # Each item is sent before the next one is asked for, an
-            # application that streams relies on that.
-            writer.flush()
+            with _writing_to_client():
+                if not start_response.headers_sent:
+                    if known_size is not None:
+                        start_response.set_known_body_size(known_size)
+                    start_response.send_headers()
+                
+                writer.write_body(chunk)
+                
+                # Each item is sent before the next one is asked for, an
+                # application that streams relies on that.
+                writer.flush()
         
         # Sends the headers of a response without a body, ends the body
-        start_response.finish()
+        with _writing_to_client():
+            start_response.finish()
         
         if writer.body_truncated:
             _logger.warning(

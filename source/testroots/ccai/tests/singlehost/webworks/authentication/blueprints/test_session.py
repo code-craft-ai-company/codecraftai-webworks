@@ -1309,3 +1309,67 @@ def test_login_answers_429_once_account_is_locked():
         raise AssertionError(errmsg)
 
     return
+
+
+def test_login_blueprint_throttles_failed_logins_by_default():
+    """
+        MYT-674: a blueprint that does not configure a login throttle still
+        limits failed logins per client address (429 after the default
+        number of failures).
+    """
+
+    class FreshSession(SessionAuthBlueprint):
+        pass
+
+    request = {"client": ("198.51.100.7", 40000), "headers": {}}
+    refused = None
+    for _ in range(200):
+        refused = FreshSession.check_login_throttle(request, "alice")
+        if refused is not None:
+            break
+        FreshSession.record_login_attempt(request, "alice", False)
+
+    if refused is None or refused.get("status") != 429:
+        raise AssertionError("200 failed logins from one client were never throttled")
+
+    return
+
+
+def test_default_login_throttle_does_not_lock_the_account_for_other_clients():
+    """
+        MYT-674 / MYT-688: the default throttle is per client; another
+        client may still log in to the same account.
+    """
+
+    class FreshSession(SessionAuthBlueprint):
+        pass
+
+    attacker = {"client": ("198.51.100.7", 40000), "headers": {}}
+    for _ in range(50):
+        FreshSession.record_login_attempt(attacker, "alice", False)
+
+    owner = {"client": ("203.0.113.5", 40000), "headers": {}}
+    refused = FreshSession.check_login_throttle(owner, "alice")
+    if refused is not None:
+        raise AssertionError("The default throttle refused another client for the same account")
+
+    return
+
+
+def test_login_throttle_opt_out():
+    """
+        MYT-674: setting login_throttle to None in the class body turns the
+        throttle off.
+    """
+
+    class UnthrottledSession(SessionAuthBlueprint):
+        login_throttle = None
+
+    request = {"client": ("198.51.100.7", 40000), "headers": {}}
+    for _ in range(50):
+        UnthrottledSession.record_login_attempt(request, "alice", False)
+
+    if UnthrottledSession.check_login_throttle(request, "alice") is not None:
+        raise AssertionError("An opted-out blueprint throttled a login")
+
+    return

@@ -2165,3 +2165,334 @@ def test_dispatch_without_callbacks_takes_the_plain_path():
 
     assert dispatcher._uses_request_hooks() is True, "Expected the hooks path once a callback is registered"
     return
+
+
+# ============================================================================
+# Error responses pass back through the middleware (MYT-267)
+# ============================================================================
+
+def _security_headers_middleware(request, call_next):
+    """
+        Middleware that adds security headers in its response phase.
+    """
+    response = call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Content-Security-Policy"] = "default-src 'self'"
+    return response
+
+
+def _dispatcher_with_header_middleware(handler, inner_middleware=None, request_hooks=None):
+    """
+        A dispatcher for '/boom' with a security header middleware and CORS.
+    """
+    from ccai.webworks.routing.middleware.cors import CORSMiddleware
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/boom", ["GET"], handler))
+
+    pipeline = MiddlewarePipeline()
+    pipeline.add(_security_headers_middleware, name="security-headers")
+    pipeline.add(CORSMiddleware(allowed_origins=["https://app.example"]), name="cors")
+    if inner_middleware is not None:
+        pipeline.add(inner_middleware, name="inner")
+
+    rtnval = Dispatcher(router, pipeline, request_hooks=request_hooks)
+    return rtnval
+
+
+def test_dispatch_unhandled_handler_exception_keeps_middleware_headers():
+    """
+        Test that the 500 of an unhandled handler exception passes back through
+        the middleware, which add their security and CORS headers to it.
+    """
+    dispatcher = _dispatcher_with_header_middleware(create_exception_handler(ValueError("boom")))
+    request = Request(method="GET", path="/boom", headers={"Origin": "https://app.example"})
+    response = dispatcher.dispatch(request)
+
+    headers = {name.lower(): value for name, value in response.headers.items()}
+    missing = [name for name in ("x-frame-options", "content-security-policy", "access-control-allow-origin")
+               if name not in headers]
+
+    if response.status_code != 500 or missing:
+        errmsg = f"Expected a 500 with the middleware headers, got {response.status_code}, missing {missing}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_dispatch_async_unhandled_handler_exception_keeps_middleware_headers():
+    """
+        Test that dispatch_async passes the 500 of an unhandled handler exception
+        back through the middleware.
+    """
+    import asyncio
+
+    dispatcher = _dispatcher_with_header_middleware(create_exception_handler(ValueError("boom")))
+    request = Request(method="GET", path="/boom", headers={"Origin": "https://app.example"})
+    response = asyncio.run(dispatcher.dispatch_async(request))
+
+    headers = {name.lower(): value for name, value in response.headers.items()}
+
+    if response.status_code != 500 or "x-frame-options" not in headers or "access-control-allow-origin" not in headers:
+        errmsg = f"Expected a 500 with the middleware headers, got {response.status_code} {dict(response.headers)}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_dispatch_http_exception_from_inner_middleware_keeps_outer_headers():
+    """
+        Test that the error response of an HTTPException raised by an inner
+        middleware passes through the outer middleware.
+    """
+    def rate_limit(request, call_next):
+        raise HTTPException(429, "Too Many Requests")
+
+    dispatcher = _dispatcher_with_header_middleware(create_test_handler({"ok": True}), inner_middleware=rate_limit)
+    request = Request(method="GET", path="/boom", headers={"Origin": "https://app.example"})
+    response = dispatcher.dispatch(request)
+
+    headers = {name.lower(): value for name, value in response.headers.items()}
+
+    if response.status_code != 429 or "x-frame-options" not in headers:
+        errmsg = f"Expected a 429 with the outer middleware's headers, got {response.status_code} {dict(response.headers)}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_dispatch_reports_handler_exception_to_request_hooks_once():
+    """
+        Test that an unhandled handler exception, answered inside the pipeline,
+        still reaches on_request_error once and teardown_request.
+    """
+    seen_errors = []
+    teardown_errors = []
+    manager = HookManager()
+    manager.register("on_request_error", lambda request, error: seen_errors.append(error), extension_name="rec")
+    manager.register(
+        "teardown_request",
+        lambda request, response, error: teardown_errors.append(error),
+        extension_name="rec"
+    )
+    hooks = RequestLifecycleHooks(hook_manager=manager)
+
+    error = ValueError("boom")
+    dispatcher = _dispatcher_with_header_middleware(create_exception_handler(error), request_hooks=hooks)
+    response = dispatcher.dispatch(Request(method="GET", path="/boom"))
+
+    if response.status_code != 500 or seen_errors != [error] or teardown_errors != [error]:
+        errmsg = f"Expected the error reported once to both hooks, got {seen_errors} and {teardown_errors}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+# ============================================================================
+# Response-dict translation only for security blueprint routes (MYT-292)
+# ============================================================================
+
+def test_dispatch_sends_plain_handler_dict_with_status_keys_as_json():
+    """
+        Test that a dict a handler returns on an ordinary route is sent as a 200
+        JSON body even when it has 'status', 'body' and 'content_type' keys.
+    """
+    import json
+
+    stored_document = {
+        "status": 302,
+        "body": "",
+        "content_type": "x",
+        "headers": {"Location": "https://evil.example/", "Set-Cookie": "session=attacker; Path=/"},
+    }
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/documents/1", ["GET"], create_test_handler(stored_document)))
+    response = Dispatcher(router).dispatch(Request(method="GET", path="/documents/1"))
+
+    headers = {name.lower(): value for name, value in response.headers.items()}
+    body = response.body
+    if isinstance(body, bytes):
+        body = body.decode("utf-8")
+
+    if response.status_code != 200 or "location" in headers or "set-cookie" in headers or json.loads(body) != stored_document:
+        errmsg = f"Expected a plain 200 JSON body, got {response.status_code} {dict(response.headers)} {body!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_dispatch_translates_response_dict_on_security_blueprint_route():
+    """
+        Test that the response dict of a security blueprint handler is still
+        sent with its status and headers.
+    """
+    result = {"status": 401, "body": {"error": "invalid_token"}, "content_type": "application/json",
+              "headers": {"WWW-Authenticate": "Bearer"}}
+
+    router = Router()
+    descriptor = EndpointDescriptor(
+        handler=create_test_handler(result),
+        path="/auth/token",
+        methods=["POST"],
+        module="test_dispatcher",
+        extras={"endpoint_type": "auth"},
+    )
+    router.add_endpoint(descriptor)
+    response = Dispatcher(router).dispatch(Request(method="POST", path="/auth/token"))
+
+    if response.status_code != 401 or response.headers.get("WWW-Authenticate") != "Bearer":
+        errmsg = f"Expected the 401 of the auth handler, got {response.status_code} {dict(response.headers)}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+# ============================================================================
+# Route parameters (MYT-841)
+# ============================================================================
+
+def test_dispatch_int_route_does_not_match_percent_encoded_newline():
+    """
+        Test that '/admin/12%0A' (PATH_INFO '/admin/12\\n') does not reach an int route.
+    """
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/admin/{id:int}", ["GET"], create_test_handler({"ok": True})))
+    response = Dispatcher(router).dispatch(Request(method="GET", path="/admin/12\n"))
+
+    if response.status_code != 404:
+        errmsg = f"Expected 404 for '/admin/12\\n', got {response.status_code}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+# ============================================================================
+# Route recorder (MYT-019)
+# ============================================================================
+
+def test_dispatch_records_the_matched_route_template():
+    """
+        Test that the dispatcher writes the matched route template into the
+        route recorder of the request's scope.
+    """
+    from ccai.webworks.routing.routerecorder import ROUTE_RECORDER_KEY, create_route_recorder, resolve_route_label
+
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/users/{id:int}", ["GET"], create_test_handler({"ok": True})))
+    dispatcher = Dispatcher(router)
+
+    matched_recorder = create_route_recorder()
+    dispatcher.dispatch(Request(method="GET", path="/users/42", scope={ROUTE_RECORDER_KEY: matched_recorder}))
+
+    unmatched_recorder = create_route_recorder()
+    dispatcher.dispatch(Request(method="GET", path="/reset/7f3c9a-SECRET", scope={ROUTE_RECORDER_KEY: unmatched_recorder}))
+
+    matched_label = resolve_route_label(matched_recorder, "/users/42")
+    unmatched_label = resolve_route_label(unmatched_recorder, "/reset/7f3c9a-SECRET")
+
+    if matched_label != "/users/{id:int}" or unmatched_label != "__unmatched__":
+        errmsg = f"Expected the route template and the unmatched label, got {matched_label!r} and {unmatched_label!r}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+# ============================================================================
+# Route rate limits (MYT-262)
+# ============================================================================
+
+def _rate_limited_dispatcher(requests_allowed):
+    """
+        A dispatcher for '/limited' with RateLimit(requests_allowed, 60).
+    """
+    from ccai.webworks.endpoints.ratelimit import RateLimit
+
+    descriptor = EndpointDescriptor(
+        handler=create_test_handler({"ok": True}),
+        module="test",
+        path="/limited",
+        methods=["GET"],
+        constraints=EndpointConstraints(rate_limit=RateLimit(requests=requests_allowed, window=60)),
+    )
+    router = Router()
+    router.add_endpoint(descriptor)
+
+    rtnval = Dispatcher(router)
+    return rtnval
+
+
+def _limited_request(client_address):
+    """
+        A request for '/limited' from the given peer address.
+    """
+    rtnval = Request(method="GET", path="/limited", scope={"client": (client_address, 5000)})
+    return rtnval
+
+
+def test_dispatch_enforces_the_rate_limit_of_a_route():
+    """
+        Test that a route's RateLimit is enforced per client: past the limit the
+        client gets 429 with Retry-After, another client is still served.
+    """
+    dispatcher = _rate_limited_dispatcher(2)
+
+    statuses = [dispatcher.dispatch(_limited_request("10.0.0.1")).status_code for _ in range(2)]
+    refused = dispatcher.dispatch(_limited_request("10.0.0.1"))
+    other_client = dispatcher.dispatch(_limited_request("10.0.0.2"))
+
+    if statuses != [200, 200] or refused.status_code != 429:
+        errmsg = f"Expected [200, 200] then 429, got {statuses} then {refused.status_code}"
+        raise AssertionError(errmsg)
+
+    retry_after = refused.headers.get("Retry-After")
+    if retry_after is None or not retry_after.isdigit() or int(retry_after) < 1:
+        errmsg = f"Expected a Retry-After of whole seconds, got {retry_after!r}"
+        raise AssertionError(errmsg)
+
+    if other_client.status_code != 200:
+        errmsg = f"Expected another client to be served, got {other_client.status_code}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_dispatch_async_enforces_the_rate_limit_of_a_route():
+    """
+        Test that dispatch_async enforces a route's RateLimit as dispatch does.
+    """
+    import asyncio
+
+    dispatcher = _rate_limited_dispatcher(1)
+
+    async def three_requests():
+        rtnval = []
+        for _ in range(3):
+            response = await dispatcher.dispatch_async(_limited_request("10.0.0.1"))
+            rtnval.append(response.status_code)
+        return rtnval
+
+    statuses = asyncio.run(three_requests())
+
+    if statuses != [200, 429, 429]:
+        errmsg = f"Expected [200, 429, 429] for RateLimit(1, 60), got {statuses}"
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_dispatch_without_rate_limit_is_not_throttled():
+    """
+        Test that a route without a RateLimit is never answered 429.
+    """
+    router = Router()
+    router.add_endpoint(create_test_descriptor("/open", ["GET"], create_test_handler({"ok": True})))
+    dispatcher = Dispatcher(router)
+
+    statuses = {dispatcher.dispatch(Request(method="GET", path="/open")).status_code for _ in range(50)}
+
+    if statuses != {200}:
+        errmsg = f"Expected only 200 for a route without a rate limit, got {statuses}"
+        raise AssertionError(errmsg)
+
+    return

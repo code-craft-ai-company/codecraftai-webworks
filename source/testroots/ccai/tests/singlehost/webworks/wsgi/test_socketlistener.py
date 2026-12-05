@@ -1004,3 +1004,59 @@ def test_set_ssl_context_installs_a_context_built_elsewhere():
         raise AssertionError(errmsg)
     
     return
+
+
+# =============================================================================
+# Client certificates (MYT-293)
+# =============================================================================
+
+def _client_verify_mode(ssl_client_cert_optional: bool) -> ssl.VerifyMode:
+    """
+        Set up TLS with ssl_ca_certs and return the verify mode of the context.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        certfile, keyfile = create_test_certificate(tmpdir)
+        config = ServerConfig(
+            host="127.0.0.1",
+            port=0,
+            ssl_certfile=certfile,
+            ssl_keyfile=keyfile,
+            ssl_ca_certs=certfile,
+            ssl_client_cert_optional=ssl_client_cert_optional,
+        )
+        listener = SocketListener(config)
+        listener.bind()
+        try:
+            listener.setup_ssl()
+            rtnval = listener._ssl_context.verify_mode
+        finally:
+            listener.close()
+    
+    return rtnval
+
+
+def test_setup_ssl_with_ca_certs_requires_a_client_certificate():
+    """
+        Test that ssl_ca_certs makes a client certificate required, as the
+        production server's SSL manager does.
+    """
+    verify_mode = _client_verify_mode(ssl_client_cert_optional=False)
+    
+    if verify_mode != ssl.CERT_REQUIRED:
+        errmsg = f"Expected ssl_ca_certs to require a client certificate, verify_mode is {verify_mode!r}"
+        raise AssertionError(errmsg)
+    
+    return
+
+
+def test_setup_ssl_allows_optional_client_certificate_when_asked():
+    """
+        Test that ssl_client_cert_optional explicitly allows clients without a certificate.
+    """
+    verify_mode = _client_verify_mode(ssl_client_cert_optional=True)
+    
+    if verify_mode != ssl.CERT_OPTIONAL:
+        errmsg = f"Expected an optional client certificate, verify_mode is {verify_mode!r}"
+        raise AssertionError(errmsg)
+    
+    return

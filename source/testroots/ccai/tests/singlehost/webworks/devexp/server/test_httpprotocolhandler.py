@@ -1930,3 +1930,72 @@ def test_non_ascii_request_target_is_decoded_as_utf8():
         raise AssertionError(errmsg)
 
     return
+
+
+# =============================================================================
+# BaseException-derived application errors (MYT-835)
+# =============================================================================
+
+class _RecordingCloseTransport:
+    """
+        A transport that records writes and closing.
+    """
+
+    def __init__(self, handler):
+        self._handler = handler
+        self.data = bytearray()
+        self.closed = False
+        self._extra = {"peername": ("127.0.0.1", 54321)}
+        return
+
+    def write(self, data):
+        self.data.extend(data)
+        return
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self._handler.connection_lost(None)
+        return
+
+    def is_closing(self):
+        return self.closed
+
+    def get_extra_info(self, key, default=None):
+        return self._extra.get(key, default)
+
+
+def test_semantic_error_closes_connection_and_is_reported_unchanged():
+    """
+        MYT-835: an application raising SemanticError (a BaseException)
+        does not leave the client connection hanging, and the error reaches
+        the loop's exception handler as the same SemanticError.
+    """
+    from ccai.errors.exceptions import SemanticError
+
+    async def semantic_error_app(scope, receive, send):
+        raise SemanticError("misuse detected by the application")
+
+    handler = HTTPProtocolHandler(app=semantic_error_app, server_host="127.0.0.1", server_port=8000, debug=False)
+    transport = _RecordingCloseTransport(handler)
+    reported = []
+
+    async def drive():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: reported.append(context))
+        handler.connection_made(transport)
+        handler.data_received(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        for _ in range(30):
+            await asyncio.sleep(0)
+        handler._cancel_keepalive_timer()
+
+    asyncio.run(drive())
+
+    if not transport.closed:
+        raise AssertionError("SemanticError from the application left the connection open")
+
+    errors = [context.get("exception") for context in reported]
+    if not any(isinstance(error, SemanticError) for error in errors):
+        errmsg = "Expected the SemanticError to be reported unchanged, got {!r}".format(errors)
+        raise AssertionError(errmsg)
+
+    return

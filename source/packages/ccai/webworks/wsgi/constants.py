@@ -35,6 +35,7 @@ HTTP_STATUS_PHRASES: Dict[int, str] = {
     413: "Request Entity Too Large",
     414: "URI Too Long",
     415: "Unsupported Media Type",
+    417: "Expectation Failed",
     422: "Unprocessable Entity",
     429: "Too Many Requests",
     431: "Request Header Fields Too Large",

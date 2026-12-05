@@ -11,7 +11,7 @@ import socket
 from typing import Any, Dict, IO, List, Optional, Tuple, Union
 from urllib.parse import unquote_to_bytes, urlsplit
 
-from ccai.webworks.wsgi.headervalidation import HEADER_NAME_PATTERN
+from ccai.webworks.wsgi.headervalidation import FORBIDDEN_VALUE_PATTERN, HEADER_NAME_PATTERN
 from ccai.webworks.wsgi.serverconfig import ServerConfig
 from ccai.webworks.wsgi.socketreader import SocketReader
 from ccai.webworks.wsgi.exceptions import (
@@ -51,6 +51,33 @@ CONTENT_LENGTH_PATTERN = re.compile(r"[0-9]+")
 
 # A chunk size is one to sixteen hexadecimal digits and nothing else
 CHUNK_SIZE_PATTERN = re.compile(r"[0-9A-Fa-f]{1,16}")
+
+# A request line is 'method SP request-target SP HTTP-version' (RFC 9112
+# section 3) and nothing else. The method is a token and is case-sensitive,
+# the target holds no space or control character, the version is spelled
+# exactly. A lenient parse (splitting on spaces, joining the middle, upper
+# casing) lets a client put text into the target that ends up in the access
+# log or reaches the application in a form a proxy in front of the server
+# did not see.
+REQUEST_LINE_PATTERN = re.compile(
+    r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+) ([^\x00-\x20\x7f]+) (HTTP/[0-9]\.[0-9])"
+)
+
+# The whitespace allowed around a header field value (RFC 9112 section 5):
+# space and horizontal tab only. 'str.strip()' also removes vertical tab,
+# form feed, NEL and no-break space, so a framing header value such as
+# 'chunked\xa0' would be read as 'chunked' here and differently by a proxy.
+HEADER_VALUE_WHITESPACE = " \t"
+
+# The one expectation a client can send (RFC 9110 section 10.1.1) and the
+# interim response that answers it
+EXPECT_CONTINUE: str = "100-continue"
+CONTINUE_RESPONSE: bytes = b"HTTP/1.1 100 Continue\r\n\r\n"
+
+# Headers whose value frames the request body. Folding (a continuation line)
+# is refused in them (RFC 9112 section 5.2 allows a 400 for obs-fold), every
+# other header keeps having its folded lines joined with a space.
+FRAMING_HEADERS: Tuple[str, ...] = ("content-length", "transfer-encoding")
 
 # The type of the objects the parser can read a request from
 RequestSource = Union[socket.socket, SocketReader]
@@ -131,35 +158,37 @@ class HTTPParser:
             
             :raises: RequestParseError if the request line is malformed.
         """
-        # Decode the line, stripping any trailing whitespace
+        # Decode the line and remove its line ending, nothing else
         try:
-            line_str = line.decode("ascii").strip()
+            line_str = line.decode("ascii")
         except UnicodeDecodeError as decode_err:
             errmsg = "Invalid characters in request line"
             raise RequestParseError(errmsg) from decode_err
-        
+
+        if line_str.endswith("\r\n"):
+            line_str = line_str[:-2]
+        elif line_str.endswith("\n"):
+            line_str = line_str[:-1]
+
         if len(line_str) == 0:
             errmsg = "Empty request line"
             raise RequestParseError(errmsg)
-        
-        # Split the request line into parts
-        parts = line_str.split(" ")
-        
-        if len(parts) < 3:
-            errmsg = f"Malformed request line: expected 'METHOD PATH HTTP/VERSION', got '{line_str}'"
+
+        line_match = REQUEST_LINE_PATTERN.fullmatch(line_str)
+        if line_match is None:
+            errmsg = f"Malformed request line: expected 'METHOD PATH HTTP/VERSION', got {line_str!r}"
             raise RequestParseError(errmsg)
-        
-        # Extract method, path, and version
-        method = parts[0].upper()
-        http_version = parts[-1].upper()
-        
-        # Path may contain spaces (though unusual), so join middle parts
-        path = " ".join(parts[1:-1])
-        
-        # Validate method
+
+        # The method is case-sensitive (RFC 9110 section 9.1), 'get' is not GET
+        method = line_match.group(1)
+        path = line_match.group(2)
+        http_version = line_match.group(3)
+
+        # Validate method. A method the server does not implement is
+        # answered 501 (RFC 9110 section 9.1).
         if method not in SUPPORTED_METHODS:
             errmsg = f"Unsupported HTTP method: {method}"
-            raise RequestParseError(errmsg)
+            raise RequestParseError(errmsg, status_code=501)
         
         # Validate HTTP version
         if http_version not in SUPPORTED_VERSIONS:
@@ -231,36 +260,47 @@ class HTTPParser:
                 errmsg = "Invalid characters in header"
                 raise RequestParseError(errmsg) from decode_err
             
+            # Only the line ending is removed. Any other character is part
+            # of the line and is checked, never stripped.
+            if line_str.endswith("\r\n"):
+                line_str = line_str[:-2]
+            elif line_str.endswith("\n"):
+                line_str = line_str[:-1]
+
             # Check for header continuation (line starts with whitespace)
             if len(line_str) > 0 and line_str[0] in (" ", "\t"):
                 if current_name is None:
                     errmsg = "Header continuation without preceding header"
                     raise RequestParseError(errmsg)
+                # A folded framing header is refused: a proxy that does not
+                # unfold it frames the request differently.
+                if current_name.lower() in FRAMING_HEADERS:
+                    errmsg = f"Folded value of header '{current_name}'"
+                    raise RequestParseError(errmsg)
                 # Append to current header value (folded header)
-                continuation = line_str.strip()
+                continuation = line_str.strip(HEADER_VALUE_WHITESPACE)
                 self._check_header_value(current_name, continuation)
                 current_value = current_value + " " + continuation
                 continue
-            
+
             # Save previous header if exists
             if current_name is not None:
                 self._store_header(headers, names_seen, current_name, current_value)
-            
+
             # Skip empty lines
-            line_str = line_str.strip()
             if len(line_str) == 0:
                 current_name = None
                 current_value = None
                 continue
-            
+
             # Parse header name and value
             if ":" not in line_str:
-                errmsg = f"Malformed header line: {line_str}"
+                errmsg = f"Malformed header line: {line_str!r}"
                 raise RequestParseError(errmsg)
-            
+
             colon_pos = line_str.index(":")
             name = line_str[:colon_pos]
-            value = line_str[colon_pos + 1:].strip()
+            value = line_str[colon_pos + 1:].strip(HEADER_VALUE_WHITESPACE)
             
             # Validate header name. Whitespace between the name and the colon
             # is rejected and not stripped: a proxy that does not strip it sees
@@ -288,17 +328,22 @@ class HTTPParser:
     
     def _check_header_value(self, name: str, value: str) -> None:
         """
-            Check that a header value holds no character that ends a line.
-            
+            Check that a header value holds no control character.
+
+            Horizontal tab is the one control character a field value may
+            hold (RFC 9110 section 5.5). CR, LF and NUL would end the line,
+            and the others (vertical tab, form feed, ...) are whitespace to
+            some parsers and not to others, which lets a proxy and this
+            server read a framing header differently.
+
             :param name: Header name, used in the error message.
             :param value: Header value with the line ending already removed.
-            
-            :raises: RequestParseError if the value contains CR, LF or NUL.
+
+            :raises: RequestParseError if the value contains a control character.
         """
-        for forbidden in ("\r", "\n", "\x00"):
-            if forbidden in value:
-                errmsg = f"Invalid character in the value of header '{name}'"
-                raise RequestParseError(errmsg)
+        if FORBIDDEN_VALUE_PATTERN.search(value) is not None:
+            errmsg = f"Invalid character in the value of header '{name}'"
+            raise RequestParseError(errmsg)
         return
     
     def _store_header(
@@ -906,16 +951,42 @@ class HTTPParser:
         
         # Parse headers
         headers = self.parse_headers_from_socket(reader)
-        
+
+        # A client must send Host with an HTTP/1.1 request (RFC 9112
+        # section 3.2), a second Host is refused while the headers are
+        # parsed.
+        if http_version == "HTTP/1.1" and self._get_header(headers, "Host") is None:
+            errmsg = "An HTTP/1.1 request must carry a Host header"
+            raise RequestParseError(errmsg)
+
         # A deadline placed on the reader bounds the request line and the
-        # headers. The body is bounded by its size limit and by the timeout
-        # of each read, a large upload is allowed to take longer.
-        reader.set_deadline(None)
-        
+        # headers. The body gets a deadline of its own, body_timeout, so a
+        # client that sends a byte just before each read times out can not
+        # hold a thread for as long as it likes. 0 leaves the body bounded
+        # by its size limit and the timeout of each read only. The deadline
+        # applies when the owner of the reader bounds its reads (the worker
+        # does); a reader without a timeout or a deadline only needs 'recv'
+        # of its socket and is left so.
+        body_timeout = self._config.body_timeout
+        reads_are_bounded = reader.timeout is not None or reader.deadline is not None
+        if body_timeout > 0 and reads_are_bounded:
+            reader.set_deadline(body_timeout)
+        else:
+            reader.set_deadline(None)
+
         # Determine body handling
         content_length_str = self._get_header(headers, "Content-Length")
         transfer_encoding = self._get_header(headers, "Transfer-Encoding")
-        
+        expectation = self._get_header(headers, "Expect")
+
+        # 100-continue is the only expectation there is (RFC 9110 section
+        # 10.1.1); a request that expects anything else is answered 417. An
+        # HTTP/1.0 client can not have sent Expect meaningfully, it is ignored.
+        if http_version == "HTTP/1.1" and expectation is not None:
+            if expectation.strip(HEADER_VALUE_WHITESPACE).lower() != EXPECT_CONTINUE:
+                errmsg = f"Unsupported expectation: {expectation}"
+                raise RequestParseError(errmsg, status_code=417)
+
         if transfer_encoding is not None:
             # A request that states its length both ways is the classic
             # request smuggling vector, it is refused and not interpreted.
@@ -929,7 +1000,7 @@ class HTTPParser:
             
             codings: List[str] = []
             for coding in transfer_encoding.split(","):
-                codings.append(coding.strip().lower())
+                codings.append(coding.strip(HEADER_VALUE_WHITESPACE).lower())
             
             final_coding = codings[-1]
             if final_coding != "chunked":
@@ -941,6 +1012,7 @@ class HTTPParser:
                 raise RequestParseError(errmsg, status_code=501)
             
             # Chunked transfer encoding
+            self._send_continue_if_expected(reader, http_version, expectation)
             body_data = self.parse_chunked_body(reader)
             
             # The body handed to the application is the decoded one, so the
@@ -955,6 +1027,9 @@ class HTTPParser:
             # Check size limit
             if self._max_request_size > 0 and content_length > self._max_request_size:
                 raise RequestEntityTooLarge(self._max_request_size, content_length)
+            
+            if content_length > 0:
+                self._send_continue_if_expected(reader, http_version, expectation)
             
             body_data = reader.read_exact(content_length)
             if len(body_data) != content_length:
@@ -978,6 +1053,34 @@ class HTTPParser:
             scheme=scheme
         )
         return rtnval
+    
+    def _send_continue_if_expected(
+        self,
+        reader: SocketReader,
+        http_version: str,
+        expectation: Optional[str]
+    ) -> None:
+        """
+            Send the interim '100 Continue' response to a client that waits for
+            it before it sends the body (RFC 9110 section 10.1.1).
+            
+            Called once the head of the request was accepted and right before
+            the first byte of the body is read. Without it, a client such as
+            curl waits a second or more before it sends the body anyway.
+            
+            :param reader: The reader of the connection; the interim response is
+                           written to its socket.
+            :param http_version: HTTP version of the request.
+            :param expectation: Value of the Expect header, None if there is none.
+        """
+        if http_version != "HTTP/1.1" or expectation is None:
+            return
+        
+        if expectation.strip(HEADER_VALUE_WHITESPACE).lower() != EXPECT_CONTINUE:
+            return
+        
+        reader.socket.sendall(CONTINUE_RESPONSE)
+        return
     
     def _describe_decoded_body(
         self,

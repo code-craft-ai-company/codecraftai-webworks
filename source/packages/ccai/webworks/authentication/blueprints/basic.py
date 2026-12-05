@@ -28,6 +28,7 @@ from typing import Any, List, Optional
 
 from ccai.webworks.authentication.basic import IdentityProvider
 from ccai.webworks.authentication.bearer import (
+    check_jwt_secret_strength,
     encode_jwt,
     extract_bearer_token,
     generate_token_id
@@ -207,6 +208,9 @@ class BasicAuthBlueprint(SecurityBlueprint):
             )
             response = cls.format_error(error, status_code=500)
             return response
+
+        if cls.issue_token:
+            check_jwt_secret_strength(cls.jwt_secret, "{}.jwt_secret".format(cls.__name__))
 
         throttled_response = cls.check_login_throttle(request, username)
         if throttled_response is not None:

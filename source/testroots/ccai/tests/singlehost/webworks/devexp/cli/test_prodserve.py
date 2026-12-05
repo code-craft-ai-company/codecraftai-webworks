@@ -236,3 +236,110 @@ def test_command_with_a_target_that_cannot_be_loaded_ends_with_app_load_error():
 if __name__ == "__main__":
     from ccai.testbase.entrypoints import generic_test_entrypoint
     generic_test_entrypoint()
+
+
+# =============================================================================
+# umask from the configuration section is octal (MYT-834)
+# =============================================================================
+
+def test_config_umask_022_is_octal():
+    """
+        MYT-834: prodserver.umask '022' (how a WEBWORKS_PRODSERVER_UMASK
+        variable arrives) is read as octal, like --umask.
+    """
+    config = ProdServeCommand().build_config(argparse.Namespace(), {"prodserver": {"umask": "022"}})
+
+    if config.umask != 0o22:
+        errmsg = "umask '022' became {!r}, expected 0o22".format(config.umask)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_config_umask_22_matches_command_line():
+    """
+        MYT-834: prodserver.umask '22' is 0o22, the value --umask 22 gives.
+    """
+    config = ProdServeCommand().build_config(argparse.Namespace(), {"prodserver": {"umask": "22"}})
+
+    if config.umask != 0o22:
+        errmsg = "umask '22' became {!r}, expected 0o22".format(config.umask)
+        raise AssertionError(errmsg)
+
+    return
+
+
+# =============================================================================
+# Operational endpoints (MYT-019 follow-up)
+# =============================================================================
+
+def test_operational_clients_option_takes_networks():
+    """
+        --operational-clients takes comma-separated networks, and the
+        configuration builds a valid ServerConfig from them.
+    """
+    args = _parse(["--operational-clients", "10.0.0.0/8, fd00::/8"])
+    config = ProdServeCommand().build_config(args, {})
+
+    if list(config.operational_clients) != ["10.0.0.0/8", "fd00::/8"]:
+        errmsg = "Unexpected operational_clients {!r}".format(config.operational_clients)
+        raise AssertionError(errmsg)
+
+    config.validate()
+    return
+
+
+def test_operational_clients_option_takes_public():
+    """
+        --operational-clients public opens the endpoints to every client.
+    """
+    config = ProdServeCommand().build_config(_parse(["--operational-clients", "public"]), {})
+
+    if config.operational_clients != "public" or config.operational_networks() is not None:
+        errmsg = "Expected 'public', got {!r}".format(config.operational_clients)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_operational_clients_default_is_loopback():
+    """
+        Without the option the endpoints answer loopback clients only.
+    """
+    config = ProdServeCommand().build_config(_parse([]), {})
+
+    if config.operational_clients != "loopback":
+        errmsg = "Expected the loopback default, got {!r}".format(config.operational_clients)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_operational_clients_from_environment_text_is_a_network_list():
+    """
+        prodserver.operational_clients given as text (an environment
+        variable) is split into networks.
+    """
+    config = ProdServeCommand().build_config(
+        argparse.Namespace(), {"prodserver": {"operational_clients": "192.168.0.0/16,10.1.2.3"}}
+    )
+
+    if list(config.operational_clients) != ["192.168.0.0/16", "10.1.2.3"]:
+        errmsg = "Unexpected operational_clients {!r}".format(config.operational_clients)
+        raise AssertionError(errmsg)
+
+    config.validate()
+    return
+
+
+def test_health_and_metrics_endpoints_can_be_turned_off():
+    """
+        --no-health-check and --no-metrics set the paths to None.
+    """
+    config = ProdServeCommand().build_config(_parse(["--no-health-check", "--no-metrics"]), {})
+
+    if config.health_check_path is not None or config.metrics_path is not None:
+        errmsg = "Expected both endpoints off, got {!r} / {!r}".format(config.health_check_path, config.metrics_path)
+        raise AssertionError(errmsg)
+
+    return

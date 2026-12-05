@@ -34,6 +34,7 @@ import urllib.parse
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, TYPE_CHECKING, Union
 
 from ccai.webworks.endpoints.descriptor import ENDPOINT_BLUEPRINT_NAME_EXTRA
+from ccai.webworks.endpoints.ratelimit import RouteRateLimiter
 from ccai.webworks.routing.request import Request
 from ccai.webworks.routing.response import (
     Response,
@@ -42,6 +43,7 @@ from ccai.webworks.routing.response import (
     RedirectResponse,
 )
 from ccai.webworks.routing.router import Router, RouteMatch, canonicalize_path
+from ccai.webworks.routing.routerecorder import record_routing
 from ccai.webworks.routing.middleware import MiddlewarePipeline
 from ccai.webworks.routing.middlewarecontext import MiddlewareContext
 from ccai.webworks.routing.middlewareregistry import MiddlewareRegistry
@@ -80,6 +82,16 @@ BLUEPRINT_NAME_EXTRA = ENDPOINT_BLUEPRINT_NAME_EXTRA
 # thread through the copied context and nowhere else.
 _application_loop: "contextvars.ContextVar[Optional[asyncio.AbstractEventLoop]]" = contextvars.ContextVar(
     "webworks_application_loop", default=None
+)
+
+
+# The unhandled exceptions of the request being dispatched. A middleware
+# receives the error response of an exception raised below it, so the
+# exception does not reach the pipeline's caller; it is collected here to be
+# passed to the teardown hook. The list is shared by the copies of the context
+# the request runs in (worker threads, tasks of the event loop).
+_request_errors: "contextvars.ContextVar[Optional[List[Exception]]]" = contextvars.ContextVar(
+    "webworks_request_errors", default=None
 )
 
 
@@ -137,6 +149,37 @@ logger = logging.getLogger(__name__)
 # 200`` with the status code embedded in the JSON body — which is what
 # was happening to ``POST /auth/session/login`` before this change.
 _AUTH_RESPONSE_DICT_KEYS = frozenset(("status", "body", "content_type"))
+
+# The translation applies to the routes of the security blueprints only. On
+# any other route a handler that returns a dict whose top-level keys a client
+# controls (a stored document) would otherwise let the client choose the
+# status and the headers, ``Location`` and ``Set-Cookie`` included.
+# SecurityBlueprint marks its descriptors with ``endpoint_type`` "auth"; the
+# ``security_blueprint`` extra marks them explicitly.
+_SECURITY_BLUEPRINT_ENDPOINT_TYPE = "auth"
+SECURITY_BLUEPRINT_EXTRA = "security_blueprint"
+
+
+def _is_security_blueprint_route(match: Optional[RouteMatch]) -> bool:
+    """
+        Return ``True`` when a route belongs to a security blueprint, the
+        only routes whose handlers may return the auth response-dict shape.
+
+        :param match: The route match, None when no route was matched.
+
+        :returns: ``True`` for a route of a security blueprint.
+    """
+    rtnval = False
+
+    if match is not None:
+        extras = getattr(match.descriptor, "extras", None)
+        if isinstance(extras, dict):
+            if extras.get(SECURITY_BLUEPRINT_EXTRA) is True:
+                rtnval = True
+            elif extras.get("endpoint_type") == _SECURITY_BLUEPRINT_ENDPOINT_TYPE:
+                rtnval = True
+
+    return rtnval
 
 
 def _is_auth_response_dict(result: object) -> bool:
@@ -332,6 +375,11 @@ class Dispatcher:
         # every request and only the first ones take the lock.
         self._first_request_pending = request_hooks is not None or on_first_request is not None
         self._first_request_lock = threading.Lock()
+
+        # The RateLimit constraints of the routes are counted here, per
+        # (route, client) pair. A server with several worker processes has
+        # one dispatcher, and so one count, per worker.
+        self._rate_limiter = RouteRateLimiter()
         return
 
     @property
@@ -556,7 +604,8 @@ class Dispatcher:
             :returns: The response, and the unhandled exception that became
                       it (None when there was none).
         """
-        error: Optional[Exception] = None
+        errors: List[Exception] = []
+        errors_token = _request_errors.set(errors)
 
         try:
             self._prepare_request(request)
@@ -564,18 +613,24 @@ class Dispatcher:
             pipeline = self._get_global_pipeline()
 
             # Routing happens inside the innermost callable so that
-            # middleware runs for every request, matched or not.
-            response = pipeline.execute(request, self._route_and_handle)
-
-        except HTTPException as exc:
-            # HTTPException raised by middleware
-            response = self._handle_http_exception(exc)
+            # middleware runs for every request, matched or not. What a
+            # middleware or the handler raises becomes a response before it
+            # reaches the middleware above, so their response phase (security
+            # headers, CORS) applies to error responses as well.
+            response = pipeline.execute(
+                request, self._route_and_handle, error_handler=self._convert_exception
+            )
 
         except Exception as exc:
-            # Unhandled exception
-            error = exc
-            self._fire_request_error(request, exc)
-            response = self._handle_unhandled_exception(exc)
+            # Raised by the outermost middleware
+            response = self._convert_exception(request, exc)
+
+        finally:
+            _request_errors.reset(errors_token)
+
+        error: Optional[Exception] = None
+        if len(errors) > 0:
+            error = errors[0]
 
         rtnval = (response, error)
         return rtnval
@@ -589,7 +644,8 @@ class Dispatcher:
             :returns: The response, and the unhandled exception that became
                       it (None when there was none).
         """
-        error: Optional[Exception] = None
+        errors: List[Exception] = []
+        errors_token = _request_errors.set(errors)
 
         try:
             self._prepare_request(request)
@@ -597,22 +653,53 @@ class Dispatcher:
             pipeline = self._get_global_pipeline()
 
             # Routing happens inside the innermost callable so that
-            # middleware runs for every request, matched or not.
+            # middleware runs for every request, matched or not. What a
+            # middleware or the handler raises becomes a response before it
+            # reaches the middleware above (see _run_pipeline).
             response = await pipeline.execute_async(
-                request, self._route_and_handle_async
+                request, self._route_and_handle_async, error_handler=self._convert_exception
             )
 
-        except HTTPException as exc:
-            # HTTPException raised by middleware
-            response = self._handle_http_exception(exc)
-
         except Exception as exc:
-            # Unhandled exception
-            error = exc
-            self._fire_request_error(request, exc)
-            response = self._handle_unhandled_exception(exc)
+            # Raised by the outermost middleware
+            response = self._convert_exception(request, exc)
+
+        finally:
+            _request_errors.reset(errors_token)
+
+        error: Optional[Exception] = None
+        if len(errors) > 0:
+            error = errors[0]
 
         rtnval = (response, error)
+        return rtnval
+
+    def _convert_exception(self, request: Request, exc: Exception) -> Response:
+        """
+            Turn an exception raised by a middleware or a handler into the
+            response that answers it.
+
+            An HTTPException becomes its error response. Any other exception
+            is unhandled: it is reported to the ``on_request_error`` hook,
+            kept for the ``teardown_request`` hook and answered with 500.
+            ``ConfigurationError`` and ``SemanticError`` are not exceptions
+            of this kind and never reach here.
+
+            :param request: The request being processed.
+            :param exc: The exception.
+
+            :returns: The error response.
+        """
+        if isinstance(exc, HTTPException):
+            rtnval = self._handle_http_exception(exc)
+        else:
+            errors = _request_errors.get()
+            if errors is not None:
+                errors.append(exc)
+
+            self._fire_request_error(request, exc)
+            rtnval = self._handle_unhandled_exception(exc)
+
         return rtnval
 
     def _dispatch_with_hooks(self, request: Request) -> Response:
@@ -855,6 +942,9 @@ class Dispatcher:
         # Populate request.path_params from the route match
         request.path_params = match.path_params
 
+        # A server that counts requests labels them by the route template
+        record_routing(getattr(request, "scope", None), match.matched_path)
+
         request.middleware_context = MiddlewareContext(
             endpoint_descriptor=match.descriptor,
             scope="route",
@@ -965,6 +1055,8 @@ class Dispatcher:
             :returns: Response from the handler or an error response.
         """
         try:
+            record_routing(getattr(request, "scope", None))
+
             resolution = self._resolve_route(request)
 
             if isinstance(resolution, RouteMatch):
@@ -980,7 +1072,9 @@ class Dispatcher:
                 if scoped_pipeline is None:
                     response = invoke(request)
                 else:
-                    response = scoped_pipeline.execute(request, invoke)
+                    response = scoped_pipeline.execute(
+                        request, invoke, error_handler=self._convert_exception
+                    )
             else:
                 response = resolution
 
@@ -998,6 +1092,8 @@ class Dispatcher:
             :returns: Response from the handler or an error response.
         """
         try:
+            record_routing(getattr(request, "scope", None))
+
             resolution = self._resolve_route(request)
 
             if isinstance(resolution, RouteMatch):
@@ -1013,7 +1109,9 @@ class Dispatcher:
                 if scoped_pipeline is None:
                     response = await invoke(request)
                 else:
-                    response = await scoped_pipeline.execute_async(request, invoke)
+                    response = await scoped_pipeline.execute_async(
+                        request, invoke, error_handler=self._convert_exception
+                    )
             else:
                 response = resolution
 
@@ -1033,6 +1131,7 @@ class Dispatcher:
             :returns: Response from the handler or an error response.
         """
         try:
+            self._enforce_rate_limit(request, match)
             self._enforce_access_policy(request, match)
 
             result = match.handler(request)
@@ -1042,10 +1141,12 @@ class Dispatcher:
             if inspect.isawaitable(result):
                 result = self._run_awaitable(result)
 
-            response = self._convert_result(result)
+            response = self._convert_result(result, match)
 
-        except HTTPException as exc:
-            response = self._handle_http_exception(exc)
+        except Exception as exc:
+            # Answered here, so the scoped and global middleware above
+            # the handler see the error response.
+            response = self._convert_exception(request, exc)
 
         return response
 
@@ -1059,6 +1160,7 @@ class Dispatcher:
             :returns: Response from the handler or an error response.
         """
         try:
+            self._enforce_rate_limit(request, match)
             self._enforce_access_policy(request, match)
 
             handler = match.handler
@@ -1080,10 +1182,12 @@ class Dispatcher:
             if inspect.isawaitable(result):
                 result = await result
 
-            response = self._convert_result(result)
+            response = self._convert_result(result, match)
 
-        except HTTPException as exc:
-            response = self._handle_http_exception(exc)
+        except Exception as exc:
+            # Answered here, so the scoped and global middleware above
+            # the handler see the error response.
+            response = self._convert_exception(request, exc)
 
         return response
 
@@ -1146,26 +1250,28 @@ class Dispatcher:
 
         return rtnval
 
-    def _convert_result(self, result: Any) -> Response:
+    def _convert_result(self, result: Any, match: Optional[RouteMatch] = None) -> Response:
         """
             Convert the value a handler returned into a response.
 
             If the handler returns a known response shape (Response,
             TemplateResponse, StreamingTemplateResponse), it is used
-            directly. The auth blueprints return the
-            ``{status, body, content_type}`` dict shape -- that is translated
-            so the wire response carries the embedded status code and any
-            attached headers (e.g. ``Set-Cookie`` from
-            ``establish_session``). Everything else is wrapped in a default
-            ``JSONResponse``.
+            directly. The handlers of the security blueprints return the
+            ``{status, body, content_type}`` dict shape -- on their routes
+            that is translated so the wire response carries the embedded
+            status code and any attached headers (e.g. ``Set-Cookie`` from
+            ``establish_session``). Everything else, that shape on any other
+            route included, is wrapped in a default ``JSONResponse``.
 
             :param result: The handler return value.
+            :param match: The route the handler was matched for, None for a
+                value that did not come from a route handler.
 
             :returns: The response to send.
         """
         if isinstance(result, _RESPONSE_TYPES):
             rtnval = result
-        elif _is_auth_response_dict(result):
+        elif _is_security_blueprint_route(match) and _is_auth_response_dict(result):
             rtnval = _auth_response_dict_to_response(result)
         else:
             rtnval = JSONResponse(result)
@@ -1249,6 +1355,63 @@ class Dispatcher:
             rtnval = None
 
         return rtnval
+
+    def _get_route_rate_limit(self, match: RouteMatch) -> Optional[Any]:
+        """
+            Get the RateLimit constraint of a matched route.
+
+            :param match: The route match.
+
+            :returns: The RateLimit, or None when the route has none.
+        """
+        rtnval: Optional[Any] = None
+
+        constraints = getattr(match.descriptor, "constraints", None)
+
+        if isinstance(constraints, dict):
+            rtnval = constraints.get("rate_limit")
+        elif constraints is not None:
+            rtnval = getattr(constraints, "rate_limit", None)
+
+        return rtnval
+
+    def _enforce_rate_limit(self, request: Request, match: RouteMatch) -> None:
+        """
+            Refuse the request when its client is over the RateLimit of the
+            matched route.
+
+            Checked before the access policy, so a client is throttled
+            whether or not it is authenticated. The client is the peer
+            address the server reported; requests without one are counted
+            together.
+
+            :param request: The incoming Request.
+            :param match: The route match.
+
+            :raises HTTPException: 429 with ``Retry-After`` when the limit
+                is exceeded.
+        """
+        rate_limit = self._get_route_rate_limit(match)
+
+        if rate_limit is not None:
+            # Imported here: the authentication package imports the
+            # routing package, and only routes with a limit need it.
+            from ccai.webworks.authentication.errors import get_client_key
+
+            allowed, retry_after = self._rate_limiter.check(
+                match.matched_path, get_client_key(request), rate_limit
+            )
+
+            if not allowed:
+                logger.debug(
+                    "Rate limit of %s exceeded for %s %s; retry after %d s",
+                    match.matched_path, request.method, request.path, retry_after
+                )
+                raise HTTPException(
+                    429, "Too Many Requests", headers={"Retry-After": str(retry_after)}
+                )
+
+        return
 
     def _enforce_access_policy(self, request: Request, match: RouteMatch) -> None:
         """

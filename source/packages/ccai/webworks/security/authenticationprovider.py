@@ -31,14 +31,10 @@ from ccai.webworks.security.jsonwebtoken import (
     JoseError,
     decode as decode_jwt,
 )
+# Shortest shared secret a :class:`JWTAuthProvider` accepts, in bytes; one
+# value for the whole package, defined next to the JWT helpers.
+from ccai.webworks.authentication.bearer import MIN_JWT_SECRET_BYTES
 from ccai.webworks.security.securitycontext import SecurityContext
-
-
-#: Shortest shared secret a :class:`JWTAuthProvider` accepts, in bytes.
-#: RFC 7518 section 3.2 requires an HMAC key at least as long as the hash
-#: output; 32 bytes is that length for HS256. A shorter secret can be
-#: found by brute force from a single captured token.
-MIN_JWT_SECRET_BYTES: int = 32
 
 
 # Module-level logger. The JWT verification helper deliberately
@@ -97,6 +93,51 @@ def _coerce_string_collection(
         if not isinstance(element, str):
             return None
     return materialized
+
+
+#: Returned by :func:`_coerce_timestamp` for a value that is not a time.
+_INVALID_TIMESTAMP = object()
+
+
+def _coerce_timestamp(value: Any) -> Any:
+    """
+        Convert a session-store time value into an aware datetime.
+
+        Stores that serialise sessions (JSON, Redis, a database) hand back
+        ISO 8601 strings or epoch seconds rather than datetime objects;
+        all three are read. Naive datetimes are taken as UTC.
+
+        :param value: The stored value.
+
+        :returns: An aware datetime, None for a missing value, or
+                  ``_INVALID_TIMESTAMP`` when the value is not a time.
+    """
+    if value is None:
+        return None
+
+    rtnval = _INVALID_TIMESTAMP
+
+    if isinstance(value, datetime):
+        rtnval = value
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            rtnval = datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            rtnval = _INVALID_TIMESTAMP
+    elif isinstance(value, str):
+        text = value.strip()
+        # Python before 3.11 does not read a trailing "Z"
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            rtnval = datetime.fromisoformat(text)
+        except ValueError:
+            rtnval = _INVALID_TIMESTAMP
+
+    if isinstance(rtnval, datetime) and rtnval.tzinfo is None:
+        rtnval = rtnval.replace(tzinfo=timezone.utc)
+
+    return rtnval
 
 
 @runtime_checkable
@@ -479,17 +520,19 @@ class SessionAuthProvider:
         if scopes is None:
             return None
 
-        authenticated_at_value = session_data.get("authenticated_at")
-        authenticated_at = None
-        if authenticated_at_value is not None:
-            if isinstance(authenticated_at_value, datetime):
-                authenticated_at = authenticated_at_value
+        # Times may be stored as datetimes, ISO 8601 strings or epoch
+        # seconds. A value that is not a time, or an expiry already
+        # passed, rejects the session rather than making it timeless.
+        authenticated_at = _coerce_timestamp(session_data.get("authenticated_at"))
+        if authenticated_at is _INVALID_TIMESTAMP:
+            return None
 
-        expires_at_value = session_data.get("expires_at")
-        expires_at = None
-        if expires_at_value is not None:
-            if isinstance(expires_at_value, datetime):
-                expires_at = expires_at_value
+        expires_at = _coerce_timestamp(session_data.get("expires_at"))
+        if expires_at is _INVALID_TIMESTAMP:
+            return None
+
+        if expires_at is not None and expires_at <= datetime.now(timezone.utc):
+            return None
 
         rtnval = SecurityContext(
             user_id=str(user_id),
@@ -603,11 +646,15 @@ class APIKeyAuthProvider:
         username = key_data.get("username")
         email = key_data.get("email")
 
-        roles_value = key_data.get("roles", ())
-        roles = tuple(roles_value)
+        # A bare string is not split into characters: malformed roles or
+        # scopes reject the key, as for sessions and JWTs.
+        roles = _coerce_string_collection(key_data.get("roles", ()))
+        if roles is None:
+            return None
 
-        scopes_value = key_data.get("scopes", ())
-        scopes = tuple(scopes_value)
+        scopes = _coerce_string_collection(key_data.get("scopes", ()))
+        if scopes is None:
+            return None
 
         rtnval = SecurityContext(
             user_id=str(user_id),

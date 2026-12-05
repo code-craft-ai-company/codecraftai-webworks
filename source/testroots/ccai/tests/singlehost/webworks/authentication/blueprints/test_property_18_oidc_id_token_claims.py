@@ -82,7 +82,7 @@ def _decode_id_token(blueprint, id_token):
     return dict(decoded.claims)
 
 
-def _create_fresh_blueprint(issuer=None, jwt_secret="test-oidc-secret",
+def _create_fresh_blueprint(issuer=None, jwt_secret="test-oidc-secret-padded-to-the-hs256-minimum",
                             id_token_lifetime=3600, clients=None):
     """
         Create a fresh OIDCBlueprint subclass to avoid class-level
@@ -159,7 +159,7 @@ def test_property_18_oidc_id_token_claims():
         # Generate random values for this iteration
         issuer_domain = _random_string(3, 12).lower()
         issuer = "https://{}.example.com".format(issuer_domain)
-        jwt_secret = _random_string(16, 32)
+        jwt_secret = _random_string(32, 48)
         id_token_lifetime = random.randint(300, 7200)
 
         client_id = _random_string(5, 20)

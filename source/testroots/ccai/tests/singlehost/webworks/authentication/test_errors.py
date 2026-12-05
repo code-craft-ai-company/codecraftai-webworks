@@ -1333,3 +1333,136 @@ def test_get_client_key_is_none_without_peer_address():
         raise AssertionError(errmsg)
     
     return
+
+
+# =============================================================================
+# Bounded throttle state (MYT-688)
+# =============================================================================
+
+def test_rate_limiter_read_only_check_creates_no_state():
+    """
+        MYT-688: is_allowed() and the other read-only lookups do not
+        create an entry for the key they are asked about.
+    """
+    limiter = RateLimiter()
+    for index in range(1000):
+        limiter.is_allowed("client-{}".format(index))
+        limiter.get_remaining_attempts("client-{}".format(index))
+        limiter.get_retry_after("client-{}".format(index))
+
+    count = len(limiter._entries)
+    if count != 0:
+        errmsg = "1000 read-only checks left {} entries".format(count)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_rate_limiter_entries_are_bounded():
+    """
+        MYT-688: the number of tracked keys never exceeds max_entries.
+    """
+    limiter = RateLimiter(RateLimitConfig(max_entries=100))
+    for index in range(1000):
+        limiter.record_attempt("client-{}".format(index), success=False)
+
+    count = len(limiter._entries)
+    if count > 100:
+        errmsg = "Expected at most 100 entries, got {}".format(count)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_lockout_entries_for_random_usernames_are_bounded():
+    """
+        MYT-688: one entry per distinct failed username is not kept
+        forever; the map is bounded and locked accounts are kept longest.
+    """
+    policy = AccountLockoutPolicy(LockoutConfig(max_failures=3, max_entries=500))
+
+    for _ in range(3):
+        policy.record_failure("victim")
+
+    for index in range(20000):
+        policy.record_failure("user-{}".format(index))
+
+    stored = len(policy._entries)
+    if stored > 500:
+        errmsg = "20000 distinct failed usernames left {} entries".format(stored)
+        raise AssertionError(errmsg)
+
+    if not policy.is_locked("victim"):
+        raise AssertionError("Expected the locked account to be kept while unlocked ones are dropped")
+
+    return
+
+
+# =============================================================================
+# Credential sanitization forms (MYT-675)
+# =============================================================================
+
+def test_sanitize_credentials_json_value_removed():
+    """
+        MYT-675: '"password": "hunter2"' loses the secret and keeps the key.
+    """
+    result = sanitize_credentials('{"password": "hunter2", "user": "bob"}')
+
+    if "hunter2" in result or '"password"' not in result or '"bob"' not in result:
+        errmsg = "Unexpected sanitized JSON: {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_sanitize_credentials_quoted_passphrase_removed():
+    """
+        MYT-675: a quoted value containing spaces is removed whole.
+    """
+    result = sanitize_credentials('login failed: password="correct horse battery"')
+
+    if "horse" in result or "battery" in result or "[REDACTED]" not in result:
+        errmsg = "Quoted pass-phrase partly survived: {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_sanitize_credentials_client_secret_json():
+    """
+        MYT-675: '"client_secret": "s3cr3t"' loses the secret.
+    """
+    result = sanitize_credentials('{"client_secret": "s3cr3t"}')
+
+    if "s3cr3t" in result:
+        errmsg = "JSON client_secret survived: {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_sanitize_dict_recurses_into_lists():
+    """
+        MYT-675: dicts inside lists are sanitized.
+    """
+    result = sanitize_dict({"items": [{"password": "p4ss"}]})
+
+    if "p4ss" in repr(result):
+        errmsg = "Password inside a list survived: {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return
+
+
+def test_sanitize_dict_redacts_whole_value_of_sensitive_key():
+    """
+        MYT-675: every member of a dict held under a sensitive key is
+        redacted, not only members with sensitive names.
+    """
+    result = sanitize_dict({"credentials": {"pass": "hunter2"}})
+
+    if "hunter2" in repr(result):
+        errmsg = "Value under 'credentials' survived: {!r}".format(result)
+        raise AssertionError(errmsg)
+
+    return

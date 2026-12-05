@@ -378,7 +378,15 @@ class SocketListener:
                 self._ssl_context.load_verify_locations(
                     cafile=self._config.ssl_ca_certs
                 )
-                self._ssl_context.verify_mode = ssl.CERT_OPTIONAL
+                # A server that is given CAs to check client certificates
+                # with requires one, as the production server does. A
+                # certificate that is optional lets an anonymous client in
+                # beside the verified ones, and the application is not told
+                # which is which; that has to be asked for explicitly.
+                if self._config.ssl_client_cert_optional:
+                    self._ssl_context.verify_mode = ssl.CERT_OPTIONAL
+                else:
+                    self._ssl_context.verify_mode = ssl.CERT_REQUIRED
         except ssl.SSLError as ssl_err:
             address = self._bound_address or "unknown"
             errmsg = f"Failed to setup SSL: {ssl_err}"

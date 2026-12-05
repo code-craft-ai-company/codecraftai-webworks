@@ -47,6 +47,11 @@ MARKDOWN_TAB_STOP = 4
 #: How deeply block quotes and lists may nest before the rest is read as a paragraph.
 MARKDOWN_MAX_NESTING = 64
 
+#: The most columns a table may have. Every body row is padded to the width of the header, so a wide header followed
+#: by rows of a single '|' turns a few bytes of input into many kilobytes of empty cells. A header row wider than
+#: this does not start a table, its lines stay paragraph text.
+MARKDOWN_MAX_TABLE_COLUMNS = 256
+
 #: The opening line of a fenced code block (after its indentation).
 MARKDOWN_FENCE_PATTERN = re.compile(r"^(`{3,}|~{3,})(.*)$")
 
@@ -884,7 +889,7 @@ class BlockParser:
     def _starts_table(self, lines: List[str], index: int) -> bool:
         """
             Whether a line is the header row of a table: it holds a pipe and the next line is a delimiter row with the
-            same number of cells.
+            same number of cells. A header of more than MARKDOWN_MAX_TABLE_COLUMNS cells does not start a table.
 
             :param lines: The lines.
             :param index: The line.
@@ -904,6 +909,9 @@ class BlockParser:
             return False
 
         header_cells = split_table_cells(header)
+        if len(header_cells) > MARKDOWN_MAX_TABLE_COLUMNS:
+            return False
+
         delimiter_cells = split_table_cells(delimiter)
         rtnval = len(header_cells) == len(delimiter_cells)
         return rtnval

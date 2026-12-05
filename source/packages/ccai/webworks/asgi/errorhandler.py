@@ -11,6 +11,8 @@ import logging
 import traceback
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Type
 
+from ccai.webworks.asgi.exceptions import BadRequestBody, RequestEntityTooLarge
+from ccai.webworks.routing.exceptions import HTTPException as RoutingHTTPException
 from ccai.webworks.asgi.constants import (
     HTTP_STATUS_PHRASES,
     MESSAGE_HTTP_RESPONSE_START,
@@ -542,13 +544,21 @@ class ErrorHandler:
         """
             Check if an exception is an HTTP exception.
             
-            An HTTP exception is one that has a status_code attribute.
+            An HTTP exception is one of the framework's exception classes
+            that stand for an HTTP error response. Having a ``status_code``
+            attribute is not enough: the errors of HTTP client libraries have
+            one too, and their status and message describe a call this
+            application made to another service. Answering with them would
+            pass that service's status and message (an API key in it, an
+            internal host name) to the client and leave the failure unlogged;
+            they are unhandled exceptions and become a logged 500.
             
             :param exc: The exception to check.
             
             :returns: True if the exception is an HTTP exception.
         """
-        return hasattr(exc, "status_code")
+        rtnval = isinstance(exc, (HTTPException, RoutingHTTPException, RequestEntityTooLarge, BadRequestBody))
+        return rtnval
     
     def _get_status_code(self, exc: Exception) -> int:
         """
